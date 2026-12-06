@@ -17,7 +17,7 @@ const NpcHorns := preload("res://scripts/npc_horns.gd")
 const Siren := preload("res://scripts/siren.gd")
 const PS2 := preload("res://scripts/ps2.gd")
 
-## Police: a share of the traffic are white patrol cars with a light bar. Speed past one (or ram
+## Police: a few of the traffic are police cruisers with a light bar. Speed past one (or ram
 ## it) and the lights and siren come on and it comes after you, joined by any others nearby,
 ## driving straight at you through the traffic. Lose them (get far enough away for long enough)
 ## or stop and let them catch you, and they give up.
@@ -62,8 +62,8 @@ const CUT_IN_ROOM := 2.5              # ...and how little room it leaves when it
 const KNOCK_DV := 1.4                 # m/s off what it was told to do = something hit it
 const KNOCK_SPIN := 0.7               # rad/s likewise
 const WRECK_WAIT := Vector2(3.0, 8.0) # s it sits after coming to rest, before driving on
-const COPS := 16                      # patrol cars among the traffic
-const SPEED_LIMIT := 70.0             # km/h: faster than this...
+const COPS := 6                       # patrol cars among the traffic
+const SPEED_LIMIT := 150.0            # km/h: faster than this...
 const COP_SEE := 50.0                 # ...this close to a cop starts a chase
 const COP_JOIN := 140.0               # other cops this close join in
 const MAX_CHASERS := 4
@@ -97,7 +97,6 @@ var _siren := Siren.new()
 var _chase := false
 var _lose_t := 0.0
 var _catch_t := 0.0
-var _cop_tex := {}                # model -> washed-out (white) copy of its texture
 var _flash_t := 0.0
 var _cooldown := 0.0              # s after a chase before another can start
 
@@ -107,10 +106,17 @@ func _ready() -> void:
 	_horns.start()
 	_siren.start()
 	_index()
+	var civ := []                     # every model but the police cruiser
+	for m in CarModels.TRAFFIC.size():
+		if m != CarModels.POLICE_MODEL:
+			civ.append(m)
 	for i in COUNT:
-		var c := _make(i % CarModels.TRAFFIC.size())
+		var c: Dictionary
 		if i < COPS:
-			_police(c, i % CarModels.TRAFFIC.size())
+			c = _make(CarModels.POLICE_MODEL)
+			_police(c)
+		else:
+			c = _make(civ[i % civ.size()])
 		_cars.append(c)
 
 
@@ -742,42 +748,15 @@ func _play(c: Dictionary) -> void:
 
 # --- Police -------------------------------------------------------------------------------
 
-## Turn a traffic car into a patrol car: washed white, a blue stripe down each side, a light bar.
-func _police(c: Dictionary, model: int) -> void:
+## Turn a police-cruiser traffic car into a patrol car: a flashing light bar and a siren
+## (the cruiser model already carries its own police livery).
+func _police(c: Dictionary) -> void:
 	c.cop = true
 	var vis: MeshInstance3D = c.vis
-	if not _cop_tex.has(model):
-		var src = (vis.material_override as ShaderMaterial).get_shader_parameter("albedo_tex")
-		var tex: Texture2D = null
-		if src is Texture2D:
-			var img: Image = (src as Texture2D).get_image().duplicate()
-			if img.is_compressed():
-				img.decompress()
-			img.convert(Image.FORMAT_RGBA8)
-			for y in img.get_height():
-				for x in img.get_width():
-					var col := img.get_pixel(x, y)
-					var l := col.get_luminance()
-					# Paintwork (bright) goes white; glass, tyres and trim (dark) stay dark.
-					var w := smoothstep(0.18, 0.4, l)
-					img.set_pixel(x, y, Color(l, l, l * 1.05).lerp(Color(0.93, 0.94, 0.96), w))
-			tex = ImageTexture.create_from_image(img)
-		_cop_tex[model] = PS2.material(Color.WHITE, tex, false, 1.0, 0.7)
-	vis.material_override = _cop_tex[model]
 	var size: Vector3 = Vector3(vis.get_aabb().size.x, vis.get_aabb().size.z, vis.get_aabb().size.y) * vis.basis.get_scale().x
 	var b: RigidBody3D = c.body
 	var len: float = c.len
 	var top := CarModels.GROUND_Y + size.y - 0.05
-	var stripe := PS2.material(Color(0.1, 0.2, 0.55))
-	for sx in [-1.0, 1.0]:
-		var st := MeshInstance3D.new()
-		var bm := BoxMesh.new()
-		bm.size = Vector3(0.03, 0.14, len * 0.8)
-		st.mesh = bm
-		st.material_override = stripe
-		st.position = Vector3(sx * size.x * 0.5, CarModels.GROUND_Y + size.y * 0.42, 0)
-		st.visibility_range_end = SEE_RANGE
-		b.add_child(st)
 	var bar := Node3D.new()
 	bar.position = Vector3(0, top + 0.08, -len * 0.05)
 	b.add_child(bar)

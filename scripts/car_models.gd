@@ -41,6 +41,8 @@ const TRAFFIC := [
 	{"name": "TEAL WRECK", "mesh": "Object_13", "w": 1.65},
 	{"name": "PURPLE WRECK", "mesh": "Object_14", "w": 1.75},
 ]
+## Index in TRAFFIC of the police cruiser: every patrol car uses it, and civilians never do.
+const POLICE_MODEL := 8
 
 static var _meshes := {}
 static var _muscle_cache := {}
