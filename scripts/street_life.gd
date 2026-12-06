@@ -12,6 +12,12 @@
 ##     some roam, they trot across the road, and they love chasing your car, barking all the way.
 ##   Cats: tabby, ginger, black, white; they sit by the walls, meow, wander, and from a car they
 ##     jump, maybe hiss, and bolt low and fast, tail up.
+##   They keep to the town: most spawn on streets lined with buildings, on the built-up side,
+##     turn back where the buildings give out to open desert, and some step over to stand by a
+##     shopfront or doorway for a while.
+##   Figures have knees, elbows, sloping shoulders and a head that turns to look about; faces
+##     are painted at 256x128 (eye sockets, irises, lids, lips, stubble, beards, age lines) and
+##     clothes have folds, pin-stripes and checks.
 ## Anything in a car's path - yours or the traffic's - gets out of it: a startled hop, then a
 ## gallop (animals) or a sprint (people) off to the side.
 ## Everything is placed around the player and recycled as you drive, like the traffic.
@@ -31,6 +37,7 @@ const SPAWN_NEAR := 90.0       # ...later ones out here...
 const SPAWN_FAR := 150.0
 const DROP := 175.0            # ...and recycled past this
 const SEE := 170.0
+const NEAR := 45.0             # small details (hands, feet, noses, ears) only drawn this close
 const ANIM_RANGE := 70.0       # legs only swing this close (no one can tell further out)
 const CELL := 32.0
 const THREAT_CELL := 40.0      # cars binned this coarse: a 3x3 block covers any threat horizon
@@ -51,6 +58,7 @@ var _boxes := {}
 var _sfx := {}                 # "bark0".."bark2" (+ "_2" double), "meow0".., "hiss": AudioStreamWAV
 var _sfx_task := -1
 var _filled := false
+var _built := {}               # segment -> how built-up each side is (see _frontage)
 var _custom := {"people": [], "dogs": [], "cats": []}
 
 # Egyptian skin tones, and what people wear.
@@ -112,18 +120,81 @@ func _player_xz() -> Vector2:
 
 
 ## A random road segment somewhere in the ring around the player: [a, b, road index] or [].
-func _random_seg() -> Array:
+## `town` (0..1) is how strongly it has to be lined with buildings: people want streets with
+## shops and flats along them, the cats like walls, the dogs go anywhere.
+func _random_seg(town := 0.0) -> Array:
 	var pp := _player_xz()
 	var near := START_NEAR if not _filled else SPAWN_NEAR
-	for attempt in 20:
+	for attempt in 30:
 		var ang := _rng.randf() * TAU
 		var p := pp + Vector2(cos(ang), sin(ang)) * sqrt(_rng.randf_range(near * near, SPAWN_FAR * SPAWN_FAR))
 		var k := _cell(p)
 		if not _segs.has(k):
 			continue
 		var opts: Array = _segs[k]
-		return opts[_rng.randi() % opts.size()]
+		var seg: Array = opts[_rng.randi() % opts.size()]
+		if town > 0.0:
+			var f := _frontage(seg)
+			var built := maxf(f.x, f.y)
+			# Open desert road: hardly anyone. Built-up both sides: everyone's welcome.
+			var keep := lerpf(1.0, clampf(0.02 + built * 2.5, 0.0, 1.0), town)
+			if _rng.randf() > keep:
+				continue
+		return seg
 	return []
+
+
+## How built-up each side of a street segment is, 0 (open desert) .. 1 (a solid street wall):
+## the share of spots just back from the kerb with a building on them. x is the side
+## `_person_spot` calls +1, y the -1 side. Worked out once per segment.
+func _frontage(seg: Array) -> Vector2:
+	var a: Vector2 = seg[0]
+	var b: Vector2 = seg[1]
+	var key := Vector4(a.x, a.y, b.x, b.y)
+	if _built.has(key):
+		return _built[key]
+	var d := (b - a).normalized()
+	var n := Vector2(-d.y, d.x)
+	var hw: float = roads[seg[2]]["w"] * 0.5
+	var steps := clampi(int(a.distance_to(b) / 7.0), 1, 8)
+	var f := Vector2.ZERO
+	for i in steps:
+		var c := a.lerp(b, (i + 0.5) / steps)
+		for off in [3.5, 7.0, 12.0, 18.0]:
+			if blocked.call(c + n * (hw + off)):
+				f.x += 1.0
+			if blocked.call(c - n * (hw + off)):
+				f.y += 1.0
+	f /= steps * 2.0          # two hits of four back from the kerb already counts as fully built
+	f = f.clamp(Vector2.ZERO, Vector2.ONE)
+	_built[key] = f
+	return f
+
+
+## Which side of the segment to walk: the one with the buildings on it, mostly.
+func _pick_side(seg: Array) -> float:
+	var f := _frontage(seg)
+	if f.x + f.y < 0.01:
+		return 1.0 if _rng.randf() < 0.5 else -1.0
+	return 1.0 if _rng.randf() < (f.x + 0.05) / (f.x + f.y + 0.1) else -1.0
+
+
+## Somewhere to stand by the buildings on our side: just off a wall or shopfront, found by
+## stepping out from the kerb. Vector2.INF if there's no wall within reach.
+func _wall_spot(p: Dictionary) -> Vector2:
+	var a: Vector2 = p.a
+	var b: Vector2 = p.b
+	var d := (b - a).normalized()
+	var n := Vector2(-d.y, d.x) * float(p.side)
+	var base: Vector2 = a.lerp(b, clampf(p.t, 0.0, 1.0)) + d * p.dir * _rng.randf_range(0.0, 3.0)
+	var hw: float = roads[p.road]["w"] * 0.5
+	var s := hw + 0.5
+	while s < hw + 16.0:
+		if blocked.call(base + n * s):
+			var spot: Vector2 = base + n * maxf(s - _rng.randf_range(0.9, 1.6), hw + 0.6)
+			return Vector2.INF if blocked.call(spot) else spot
+		s += 1.0
+	return Vector2.INF
 
 
 ## How far from the centreline someone walks: the pavement on the main roads, the very edge of
@@ -143,7 +214,8 @@ func _make_person() -> Dictionary:
 			"speed": 0.0, "walk": 1.3, "pause": 0.0, "dodge": 0.0, "dodge_dir": 0.0, "phase": 0.0,
 			"pos": Vector2.ZERO, "yaw": 0.0, "legs": [], "arms": [], "anim": null,
 			"state": "path", "goal": Vector2.ZERO, "timer": 0.0, "startle": 0.0, "look": Vector2.ZERO,
-			"run": 5.0, "body": null, "man": true}
+			"run": 5.0, "body": null, "man": true, "old": false, "knees": [], "elbows": [], "head": null,
+			"look_off": randf() * TAU, "long": false}
 	return p
 
 
@@ -155,6 +227,9 @@ func _dress(p: Dictionary) -> void:
 	p.arms = []
 	p.anim = null
 	p.body = null
+	p.knees = []
+	p.elbows = []
+	p.head = null
 	if not _custom["people"].is_empty() and _rng.randf() < 0.85:
 		p.anim = _instance_custom(node, "people", 1.7)
 		p.run = _rng.randf_range(4.3, 5.6)
@@ -164,21 +239,30 @@ func _dress(p: Dictionary) -> void:
 	var kid := _rng.randf() < 0.12
 	var woman := _rng.randf() < 0.45
 	var old := not kid and _rng.randf() < 0.15
-	var hair: Color = HAIR[3] if old else HAIR[_rng.randi() % 3]
+	var hi := 3 if old else _rng.randi() % 3
+	var hair: Color = HAIR[hi]
 	var body := Node3D.new()
-	body.scale = Vector3.ONE * (0.66 if kid else _rng.randf_range(0.94, 1.06))
+	# Everyone a bit different: height, and how broad or slight they're built.
+	var tall := 0.66 if kid else (_rng.randf_range(0.92, 1.02) if woman else _rng.randf_range(0.95, 1.07))
+	body.scale = Vector3.ONE * tall
+	var g := 0.95 if kid else snappedf(_rng.randf_range(0.9, 1.16) + (0.06 if old else 0.0), 0.04)
 	node.add_child(body)
 	p.body = body
 	p.man = not woman
+	p.old = old
 	p.run = 3.0 if old else (4.2 if kid else _rng.randf_range(4.4, 5.8))
 	# What they're wearing.
 	var robe := false           # galabeya / thobe / abaya: one long garment to the ankles
+	p.long = false
 	var top: Color
 	var bottom: Color
 	var head := "hair"          # hair, kufi, shemagh, ghutra, imma, hijab
 	var head_col := Color.WHITE
 	var niqab := false
-	var facial := 0             # 0 clean-shaven, 1 mustache, 2 beard
+	var facial := 0             # 0 clean-shaven, 1 mustache, 2 beard, 3 stubble
+	var top_tex := "cloth"      # cloth, stripe, check
+	var short_sleeves := false
+	var tucked := false
 	if woman:
 		if _rng.randf() < 0.6:
 			robe = true
@@ -191,90 +275,151 @@ func _dress(p: Dictionary) -> void:
 		head_col = Color(0.06, 0.06, 0.07) if niqab else HIJAB[_rng.randi() % HIJAB.size()]
 	else:
 		if not kid:
-			facial = [0, 1, 1, 2, 2][_rng.randi() % 5]
+			facial = [0, 1, 1, 2, 2, 3, 3][_rng.randi() % 7]
 		var r := _rng.randf()
 		if not kid and r < 0.22:
 			robe = true                    # Gulf-style thobe and headdress
 			top = THOBE
 			head = "shemagh" if _rng.randf() < 0.55 else "ghutra"
 		elif not kid and r < 0.55:
-			robe = true                    # Egyptian galabeya
+			robe = true                    # Egyptian galabeya, plain or pin-striped
 			top = GALABEYA[_rng.randi() % GALABEYA.size()]
+			top_tex = "stripe" if _rng.randf() < 0.3 else "cloth"
 			head = ["hair", "kufi", "imma", "imma"][_rng.randi() % 4] if old or _rng.randf() < 0.5 else "hair"
 		else:
 			top = SHIRTS[_rng.randi() % SHIRTS.size()]
 			bottom = TROUSERS[_rng.randi() % TROUSERS.size()]
 			head = "kufi" if _rng.randf() < 0.1 else "hair"
+			top_tex = ["cloth", "cloth", "cloth", "stripe", "check"][_rng.randi() % 5]
+			short_sleeves = _rng.randf() < 0.4
+			tucked = not kid and _rng.randf() < 0.5
+	top = _vary(top, 0.04)
+	p.long = robe or woman      # robe or a long skirt: shorter steps
 	if robe:
 		bottom = top
+	else:
+		bottom = _vary(bottom, 0.04)
+	var low_tex := top_tex if robe else "cloth"
 	var shoe := Color(0.14, 0.11, 0.09) if _rng.randf() < 0.6 else Color(0.42, 0.3, 0.2)
-	# Legs, pivoting at the hip: trouser legs, or just the shins showing under a robe.
+	var shade_skin := Color(skin.r * 0.9, skin.g * 0.86, skin.b * 0.85)
+	# Legs, pivoting at the hip, bending at the knee: thigh, shin, a foot pointing forward.
+	# Under a robe only the shins and feet ever show.
+	var hip_x := 0.1 if woman else 0.092
+	p.knees = []
 	for sx in [-1.0, 1.0]:
 		var hip := Node3D.new()
-		hip.position = Vector3(sx * 0.095, 0.9, 0)
+		hip.position = Vector3(sx * hip_x * g, 0.93, 0)
 		body.add_child(hip)
-		_part(hip, _frustum(Vector2(0.085, 0.09), Vector2(0.055, 0.06), 0.82, 6), Vector3.ZERO, bottom)
-		_part(hip, _frustum(Vector2(0.055, 0.12), Vector2(0.055, 0.13), 0.07, 6), Vector3(0, -0.81, -0.05), shoe)
+		_part(hip, _frustum(Vector2(0.085, 0.09) * g, Vector2(0.06, 0.066), 0.47, 7), Vector3.ZERO, bottom, low_tex)
+		var knee := Node3D.new()
+		knee.position = Vector3(0, -0.46, 0)
+		hip.add_child(knee)
+		_part(knee, _frustum(Vector2(0.06, 0.064), Vector2(0.042, 0.046), 0.42, 7), Vector3.ZERO, bottom, low_tex)
+		_part(knee, _ellipsoid(Vector3(0.05, 0.036, 0.118), 6, 4), Vector3(0, -0.43, -0.05), shoe, "", NEAR)
 		p.legs.append(hip)
-	# Torso: a long flared robe, or a shirt over the hips of the trousers (or a long skirt).
+		p.knees.append(knee)
+	# Torso: hips, a waist, a chest broader at the shoulders, rounded off at the shoulders.
+	var chest_w := (0.18 if woman else 0.2) * g
+	var waist := Vector2(0.15, 0.105) * g
+	var hips := Vector2(0.175 if woman else 0.16, 0.115) * g
+	_part(body, _frustum(Vector2(0.11, 0.085) * g, Vector2(chest_w, 0.11 * g), 0.09, 10), Vector3(0, 1.53, 0), top, top_tex)   # sloping shoulders, the collar
+	_part(body, _frustum(Vector2(chest_w, 0.11 * g), waist * 1.08, 0.17, 10), Vector3(0, 1.44, 0), top, top_tex)
+	if woman and not robe:
+		_part(body, _ellipsoid(Vector3(0.14 * g, 0.075, 0.12 * g), 8, 4), Vector3(0, 1.3, -0.012), top, "weave", NEAR)
 	if robe:
-		_part(body, _frustum(Vector2(0.2, 0.12), Vector2(0.27, 0.2), 1.38, 8), Vector3(0, 1.47, 0), top)
+		var hem := Vector2(0.27, 0.22) if woman else Vector2(0.25, 0.2)
+		_part(body, _frustum(waist * 1.08, hem * g, 1.22, 10), Vector3(0, 1.27, 0), top, top_tex + "_hem")
 	else:
-		_part(body, _frustum(Vector2(0.2, 0.12), Vector2(0.16, 0.11), 0.58, 8), Vector3(0, 1.47, 0), top)
-		if woman:
-			_part(body, _frustum(Vector2(0.16, 0.12), Vector2(0.25, 0.2), 0.86, 8), Vector3(0, 0.92, 0), bottom)
+		var shirt_end := 1.02 if tucked else 0.94
+		_part(body, _frustum(waist * 1.08, (hips + Vector2(0.008, 0.008)) if not tucked else waist * 1.04, 1.27 - shirt_end, 10), Vector3(0, 1.27, 0), top, top_tex)
+		if woman:      # long skirt to the ankles
+			_part(body, _frustum(waist * 1.03, Vector2(0.26, 0.21) * g, 1.0, 10), Vector3(0, 1.06, 0), bottom, "cloth_hem")
 		else:
-			_part(body, _frustum(Vector2(0.165, 0.115), Vector2(0.17, 0.115), 0.14, 8), Vector3(0, 0.96, 0), bottom)
-	# Arms, pivoting at the shoulder: sleeve and hand.
+			_part(body, _frustum(waist * 1.03, hips, 0.15, 10), Vector3(0, 1.06, 0), bottom, "cloth")
+			if tucked:
+				_part(body, _frustum(waist * 1.06, waist * 1.06, 0.035, 10), Vector3(0, 1.045, 0), Color(0.16, 0.11, 0.08), "", NEAR)
+	# Arms, pivoting at the shoulder, bending at the elbow: sleeve, forearm, hand.
+	p.elbows = []
+	var sh_x := chest_w + 0.015
 	for sx in [-1.0, 1.0]:
+		_part(body, _ellipsoid(Vector3(0.064, 0.055, 0.064), 6, 4), Vector3(sx * (sh_x - 0.025), 1.415, 0), top, "weave", NEAR)
 		var sh := Node3D.new()
-		sh.position = Vector3(sx * 0.235, 1.41, 0)
+		sh.position = Vector3(sx * sh_x, 1.425, 0)
+		sh.rotation.z = sx * 0.06              # arms hang a little out from the body
 		body.add_child(sh)
-		_part(sh, _frustum(Vector2(0.06, 0.06), Vector2(0.048, 0.05), 0.58, 6), Vector3.ZERO, top)
-		_part(sh, _ellipsoid(Vector3(0.045, 0.06, 0.035), 6, 4), Vector3(0, -0.62, 0), skin)
+		_part(sh, _frustum(Vector2(0.058, 0.06), Vector2(0.046, 0.048), 0.3, 7), Vector3.ZERO, top, top_tex)
+		var elbow := Node3D.new()
+		elbow.position = Vector3(0, -0.29, 0)
+		sh.add_child(elbow)
+		if robe:           # loose robe sleeves, widening to the wrist
+			_part(elbow, _frustum(Vector2(0.05, 0.05), Vector2(0.062, 0.058), 0.25, 7), Vector3.ZERO, top, top_tex)
+		else:
+			_part(elbow, _frustum(Vector2(0.046, 0.047), Vector2(0.036, 0.034), 0.25, 7), Vector3.ZERO, skin if short_sleeves else top, "" if short_sleeves else top_tex)
+		_part(elbow, _ellipsoid(Vector3(0.038, 0.075, 0.022), 6, 4), Vector3(0, -0.31, -0.005), shade_skin, "", NEAR)
 		p.arms.append(sh)
-	# Neck and head, the face painted on.
-	_part(body, _frustum(Vector2(0.05, 0.05), Vector2(0.055, 0.055), 0.1, 6), Vector3(0, 1.55, 0), skin)
+		p.elbows.append(elbow)
+	# Neck, and the head on top of it (its own node, so it can turn and look about).
+	_part(body, _frustum(Vector2(0.05, 0.048), Vector2(0.058, 0.055), 0.13, 7), Vector3(0, 1.6, 0.005), shade_skin)
+	var hd := Node3D.new()
+	hd.position = Vector3(0, 1.56, 0)
+	if kid:
+		hd.scale = Vector3.ONE * 1.18      # kids: bigger heads for their size
+	body.add_child(hd)
+	p.head = hd
+	var bald := old and not woman and head == "hair" and _rng.randf() < 0.5
 	var face := MeshInstance3D.new()
-	face.mesh = _ellipsoid(Vector3(0.095, 0.12, 0.108), 10, 7)
-	face.material_override = _face_mat(si, facial, woman, HAIR.find(hair), head != "hair" or woman)
-	face.position = Vector3(0, 1.65, 0)
+	face.mesh = _ellipsoid(Vector3(0.088, 0.118, 0.104), 14, 9)
+	face.material_override = _face_mat(si, facial, woman, hi, head != "hair" or (woman and head == "hijab"), old, bald)
+	face.position = Vector3(0, 0.09, 0)
 	face.visibility_range_end = SEE
 	face.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	body.add_child(face)
-	_part(body, _ellipsoid(Vector3(0.014, 0.024, 0.018), 4, 3), Vector3(0, 1.64, -0.1), Color(skin.r * 0.92, skin.g * 0.9, skin.b * 0.9))   # nose
+	hd.add_child(face)
+	# A nose that stands out from the face, and ears unless something's over them.
+	_part(hd, _frustum(Vector2(0.007, 0.006), Vector2(0.017, 0.017), 0.048, 4), Vector3(0, 0.128, -0.1), skin, "", NEAR)
+	if head in ["hair", "kufi", "imma"] and not woman:
+		for sx in [-1.0, 1.0]:
+			_part(hd, _ellipsoid(Vector3(0.013, 0.03, 0.02), 5, 3), Vector3(sx * 0.087, 0.085, 0.012), shade_skin, "", NEAR)
+	var hair_k := _rng.randf_range(1.0, 1.07)
 	match head:
 		"hair":
-			if woman:      # a girl's hair, down her back
-				_part(body, _ellipsoid(Vector3(0.105, 0.11, 0.115), 8, 5), Vector3(0, 1.68, 0.02), hair)
-				_part(body, _frustum(Vector2(0.09, 0.05), Vector2(0.1, 0.05), 0.25, 6), Vector3(0, 1.66, 0.07), hair)
-			else:
-				_part(body, _ellipsoid(Vector3(0.1, 0.085, 0.112), 8, 4), Vector3(0, 1.69, 0.012), hair)
+			if woman:      # a girl's hair, tied back down her back
+				_part(hd, _ellipsoid(Vector3(0.096, 0.1, 0.11) * hair_k, 8, 5), Vector3(0, 0.12, 0.012), hair)
+				_part(hd, _frustum(Vector2(0.075, 0.045), Vector2(0.05, 0.035), 0.24, 6), Vector3(0, 0.08, 0.085), hair, "", NEAR)
+			elif not bald:
+				_part(hd, _ellipsoid(Vector3(0.093, 0.078, 0.106) * hair_k, 10, 5), Vector3(0, 0.13, 0.01), hair)
 		"kufi":
-			_part(body, _frustum(Vector2(0.098, 0.105), Vector2(0.1, 0.107), 0.08, 8), Vector3(0, 1.77, 0.005), Color(0.95, 0.94, 0.9))
+			_part(hd, _frustum(Vector2(0.092, 0.1), Vector2(0.094, 0.102), 0.075, 10), Vector3(0, 0.228, 0.008), Color(0.95, 0.94, 0.9), "cloth")
 		"imma":       # Upper Egyptian turban: white cloth wound round and round
-			_part(body, _frustum(Vector2(0.13, 0.135), Vector2(0.125, 0.13), 0.06, 8), Vector3(0, 1.8, 0.005), Color(0.96, 0.95, 0.92))
-			_part(body, _frustum(Vector2(0.115, 0.12), Vector2(0.13, 0.135), 0.06, 8), Vector3(0, 1.74, 0.005), Color(0.9, 0.89, 0.86))
-			_part(body, _ellipsoid(Vector3(0.1, 0.05, 0.105), 8, 3), Vector3(0, 1.8, 0.005), Color(0.96, 0.95, 0.92))
+			_part(hd, _frustum(Vector2(0.122, 0.128), Vector2(0.118, 0.124), 0.06, 10), Vector3(0, 0.27, 0.008), Color(0.96, 0.95, 0.92), "cloth")
+			_part(hd, _frustum(Vector2(0.108, 0.114), Vector2(0.122, 0.128), 0.06, 10), Vector3(0, 0.21, 0.008), Color(0.9, 0.89, 0.86), "cloth")
+			_part(hd, _ellipsoid(Vector3(0.095, 0.05, 0.1), 8, 3), Vector3(0, 0.27, 0.008), Color(0.96, 0.95, 0.92))
 		"shemagh", "ghutra":
 			var cloth := MeshInstance3D.new()
-			cloth.mesh = _ellipsoid(Vector3(0.118, 0.1, 0.128), 8, 5)
-			cloth.material_override = _shemagh_mat() if head == "shemagh" else _mat(Color(0.96, 0.96, 0.94))
-			cloth.position = Vector3(0, 1.69, 0.008)
+			cloth.mesh = _ellipsoid(Vector3(0.11, 0.1, 0.122), 10, 5)
+			cloth.material_override = _shemagh_mat() if head == "shemagh" else _mat(Color(0.96, 0.96, 0.94), "weave")
+			cloth.position = Vector3(0, 0.15, 0.028)    # set back: the face shows under it
 			cloth.visibility_range_end = SEE
-			body.add_child(cloth)
+			hd.add_child(cloth)
 			var drape := MeshInstance3D.new()
-			drape.mesh = _frustum(Vector2(0.125, 0.08), Vector2(0.21, 0.1), 0.34, 8)
+			drape.mesh = _frustum(Vector2(0.118, 0.08), Vector2(0.2, 0.1), 0.34, 10)
 			drape.material_override = cloth.material_override
-			drape.position = Vector3(0, 1.72, 0.07)
+			drape.position = Vector3(0, 0.18, 0.075)
 			drape.visibility_range_end = SEE
-			body.add_child(drape)
-			_part(body, _frustum(Vector2(0.112, 0.122), Vector2(0.112, 0.122), 0.03, 8), Vector3(0, 1.755, 0.008), Color(0.04, 0.04, 0.05))  # agal
+			hd.add_child(drape)
+			_part(hd, _frustum(Vector2(0.105, 0.116), Vector2(0.105, 0.116), 0.03, 10), Vector3(0, 0.215, 0.02), Color(0.04, 0.04, 0.05))  # agal
 		"hijab":
-			_part(body, _ellipsoid(Vector3(0.118, 0.135, 0.12), 8, 5), Vector3(0, 1.66, 0.032), head_col)
-			_part(body, _frustum(Vector2(0.11, 0.1), Vector2(0.23, 0.16), 0.22, 8), Vector3(0, 1.58, 0.015), head_col)
+			_part(hd, _ellipsoid(Vector3(0.11, 0.13, 0.115), 10, 6), Vector3(0, 0.1, 0.03), head_col, "weave")
+			_part(hd, _frustum(Vector2(0.1, 0.095), Vector2(0.22, 0.155), 0.22, 10), Vector3(0, 0.02, 0.015), head_col, "cloth")
 			if niqab:
-				_part(body, _ellipsoid(Vector3(0.085, 0.07, 0.03), 6, 3), Vector3(0, 1.6, -0.095), head_col)
+				_part(hd, _ellipsoid(Vector3(0.08, 0.068, 0.03), 8, 3), Vector3(0, 0.04, -0.092), head_col)
+
+
+## A colour nudged a little lighter or darker and warmer or cooler, so no two people match.
+## (In steps, so they still share a handful of materials.)
+func _vary(c: Color, amount: float) -> Color:
+	var k := 1.0 + snappedf(_rng.randf_range(-amount, amount), amount * 0.5)
+	var warm := snappedf(_rng.randf_range(-amount, amount), amount * 0.5) * 0.5
+	return Color(clampf(c.r * k + warm, 0.0, 1.0), clampf(c.g * k, 0.0, 1.0), clampf(c.b * k - warm, 0.0, 1.0))
 
 
 ## Mesh helpers (cached): a tapered prism hanging down from its top, and a low-poly ellipsoid
@@ -292,15 +437,23 @@ func _frustum(r_top: Vector2, r_bot: Vector2, h: float, sides: int) -> ArrayMesh
 		var b := Vector3(cos(t1) * r_top.x, 0, sin(t1) * r_top.y)
 		var c := Vector3(cos(t1) * r_bot.x, -h, sin(t1) * r_bot.y)
 		var d := Vector3(cos(t0) * r_bot.x, -h, sin(t0) * r_bot.y)
-		var n := Vector3(cos((t0 + t1) * 0.5), 0.0, sin((t0 + t1) * 0.5))
-		for v in [a, c, b, a, d, c]:
-			st.set_normal(n)
-			st.add_vertex(v)
+		var n0 := Vector3(cos(t0), 0.0, sin(t0))
+		var n1 := Vector3(cos(t1), 0.0, sin(t1))
+		var u0 := float(k) / sides
+		var u1 := float(k + 1) / sides
+		# Smooth normals round the sides (rounded limbs, not facets), u round, v down.
+		for q in [[a, n0, Vector2(u0, 0)], [c, n1, Vector2(u1, 1)], [b, n1, Vector2(u1, 0)],
+				[a, n0, Vector2(u0, 0)], [d, n0, Vector2(u0, 1)], [c, n1, Vector2(u1, 1)]]:
+			st.set_normal(q[1])
+			st.set_uv(q[2])
+			st.add_vertex(q[0])
 		for v in [Vector3.ZERO, b, a]:
 			st.set_normal(Vector3.UP)
+			st.set_uv(Vector2(0.5, 0.02))
 			st.add_vertex(v)
 		for v in [Vector3(0, -h, 0), d, c]:
 			st.set_normal(Vector3.DOWN)
+			st.set_uv(Vector2(0.5, 0.98))
 			st.add_vertex(v)
 	var m := st.commit()
 	_boxes[key] = m
@@ -330,72 +483,211 @@ func _ellipsoid(r: Vector3, segs: int, rings: int) -> ArrayMesh:
 	return m
 
 
-func _part(parent: Node3D, mesh: Mesh, pos: Vector3, col: Color) -> MeshInstance3D:
+func _part(parent: Node3D, mesh: Mesh, pos: Vector3, col: Color, tex := "", far := SEE) -> MeshInstance3D:
 	var mi := MeshInstance3D.new()
 	mi.mesh = mesh
-	mi.material_override = _mat(col)
+	mi.material_override = _mat(col, tex)
 	mi.position = pos
-	mi.visibility_range_end = SEE
+	mi.visibility_range_end = far
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	parent.add_child(mi)
 	return mi
 
 
-func _mat(col: Color) -> Material:
-	var ck := col.to_html()
+## A flat colour, or that colour woven into one of the cloth textures (`_cloth_tex`).
+func _mat(col: Color, tex := "") -> Material:
+	var ck := col.to_html() + tex
 	if not _mats.has(ck):
-		_mats[ck] = PS2.material(col)
+		_mats[ck] = PS2.material(col) if tex == "" else PS2.material(col, _cloth_tex(tex), false, 1.0, 0.5)
 	return _mats[ck]
 
 
-## Chunky low-res face, PS2 style: skin, eyes and brows, a mouth, cheek shading, maybe a mustache
-## or a beard, and hair round the back and top when the head is bare.
-func _face_mat(skin_i: int, facial: int, woman: bool, hair_i: int, covered: bool) -> Material:
-	var key := "face%d_%d_%s_%d_%s" % [skin_i, facial, woman, hair_i, covered]
+## Greyscale cloth, multiplied by the garment's colour: soft vertical folds and creases, a
+## slub in the weave, and on long robes and skirts ("..._hem") a darker dusty hem. "stripe"
+## adds thin pin-stripes, "check" a plaid, "weave" is just the slub (for rounded parts).
+func _cloth_tex(kind: String) -> Texture2D:
+	var key := "tex_" + kind
 	if _mats.has(key):
 		return _mats[key]
-	var n := 64
-	var skin: Color = SKIN[skin_i]
-	var hair: Color = HAIR[maxi(hair_i, 0)]
+	var n := 32
+	var r := RandomNumberGenerator.new()
+	r.seed = hash(kind)
 	var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
-	img.fill(skin)
-	# (angle from the front in degrees, height 0 top .. 1 chin) -> pixel
-	var put := func(deg: float, v: float, col: Color, w := 1, h := 1) -> void:
-		var x := int(n * 0.5 + deg / 360.0 * n)
-		var y := int(v * n)
-		for dx in w:
-			for dy in h:
-				img.set_pixel(posmod(x + dx, n), clampi(y + dy, 0, n - 1), col)
-	var shade := Color(skin.r * 0.82, skin.g * 0.8, skin.b * 0.8)
+	var folds := []
+	if not kind.begins_with("weave"):
+		for i in 5:
+			folds.append([r.randf() * n, r.randf_range(1.5, 3.5), r.randf_range(0.05, 0.11)])
 	for y in n:
 		for x in n:
-			var deg := (float(x) / n - 0.5) * 360.0
-			var v := float(y) / n
-			if absf(deg) > 55.0 and v > 0.35:
-				img.set_pixel(x, y, shade)                         # sides of the face, in shade
-			if not covered and (v < 0.3 or (absf(deg) > 70.0 and v < 0.62)):
-				img.set_pixel(x, y, hair)                          # hair: top and back
-	for sgn in [-1.0, 1.0]:
-		put.call(sgn * 15.0 - 3.0, 0.41, Color(0.92, 0.9, 0.86), 2, 1)   # eye whites
-		put.call(sgn * 15.0 - 1.0, 0.41, Color(0.12, 0.08, 0.06), 1, 1)  # pupils
-		put.call(sgn * 15.0 - 4.0, 0.36, hair if not woman else Color(0.1, 0.08, 0.07), 3, 1)   # brows
-	put.call(-5.0, 0.62, Color(skin.r * 0.62, skin.g * 0.42, skin.b * 0.38), 3, 1)               # mouth
-	if woman:
-		put.call(-17.0, 0.52, Color(skin.r * 1.05, skin.g * 0.85, skin.b * 0.82), 2, 1)
-		put.call(13.0, 0.52, Color(skin.r * 1.05, skin.g * 0.85, skin.b * 0.82), 2, 1)
-	if facial >= 1:
-		put.call(-11.0, 0.58, hair, 6, 1)                                   # mustache
-	if facial == 2:
-		for y in range(int(0.6 * n), int(0.8 * n)):
-			for x in range(int(n * 0.5 - 0.085 * n), int(n * 0.5 + 0.085 * n)):
-				if not (y == int(0.62 * n) and absf(x - n * 0.5 + 1) < 2):   # leave the mouth
-					img.set_pixel(x, y, hair)
-		for sgn in [-1.0, 1.0]:
-			put.call(sgn * 32.0 - 2.0, 0.42, hair, 3, 12)                    # sideburns into the beard
-	var tex := ImageTexture.create_from_image(img)
-	var m := PS2.material(Color.WHITE, tex, false, 1.0, 0.5)
+			var v := 1.0 - r.randf() * 0.05 - (0.03 if not kind.begins_with("weave") else 0.0)
+			for f in folds:
+				var dx := absf(x - f[0])
+				dx = minf(dx, n - dx)
+				v -= f[2] * maxf(0.0, 1.0 - dx / f[1]) * (0.6 + 0.4 * float(y) / n)
+			if kind.ends_with("_hem") and y >= n - 2:
+				v *= 0.85                                        # hem: dusty, in shadow
+			match kind.trim_suffix("_hem"):
+				"stripe":
+					if x % 6 == 0:
+						v *= 0.6
+				"check":
+					if x % 8 < 2 or y % 8 < 2:
+						v *= 0.72
+					if x % 8 < 2 and y % 8 < 2:
+						v *= 0.8
+			img.set_pixel(x, y, Color(v, v, v))
+	var t := ImageTexture.create_from_image(img)
+	_mats[key] = t
+	return t
+
+
+## The face, painted onto the head (u goes round it, 0.5 at the front; v from the crown 0 to
+## under the chin 1): skin shaded down the sides and under the jaw, eye sockets, whites, dark
+## irises and a lash line, brows, a nose with its bridge and nostrils, two-tone lips, warm
+## cheeks; then whatever they've got: stubble, a mustache, a full beard, crow's feet and a
+## lined brow with age, and the hair round the top and back when the head's bare.
+func _face_mat(skin_i: int, facial: int, woman: bool, hair_i: int, covered: bool, old := false, bald := false) -> Material:
+	var key := "face%d_%d_%s_%d_%s_%s_%s" % [skin_i, facial, woman, hair_i, covered, old, bald]
+	if _mats.has(key):
+		return _mats[key]
+	var r := RandomNumberGenerator.new()
+	r.seed = hash(key)
+	var skin: Color = SKIN[skin_i]
+	var hair: Color = HAIR[maxi(hair_i, 0)]
+	var img := Image.create(256, 128, false, Image.FORMAT_RGBA8)
+	img.fill(skin)
+	var dark := Color(skin.r * 0.55, skin.g * 0.42, skin.b * 0.36)
+	var shadow := Color(skin.r * 0.62, skin.g * 0.5, skin.b * 0.46)
+	var light := Color(minf(skin.r * 1.18, 1.0), minf(skin.g * 1.16, 1.0), minf(skin.b * 1.14, 1.0))
+	var lips := Color(skin.r * 0.86, skin.g * 0.56, skin.b * 0.52)
+	# Modelling: sides of the face, temples, under the jaw and chin, lit brow and cheekbones.
+	for x in 256:
+		var deg := absf((x / 256.0 - 0.5) * 360.0)
+		if deg > 42.0:
+			_face_area(img, x, x + 1, 0.3, 1.0, Color(shadow, clampf((deg - 42.0) / 70.0, 0.0, 0.45)))
+		var jaw := 0.74 - 0.12 * clampf(deg / 50.0, 0.0, 1.0)
+		_face_area(img, x, x + 1, jaw, 1.0, Color(shadow, 0.3))
+	_face_area(img, _fx(-30), _fx(30), 0.86, 1.0, Color(shadow, 0.35))
+	_face_oval(img, 0, 0.29, 26, 0.07, Color(light, 0.25))
+	for sg in [-1.0, 1.0]:
+		_face_oval(img, sg * 27, 0.5, 9, 0.045, Color(light, 0.22))                 # cheekbones
+		_face_oval(img, sg * 22, 0.56, 9, 0.05, Color(skin.r, skin.g * 0.78, skin.b * 0.75, 0.3 if woman else 0.18))
+		_face_oval(img, sg * 16, 0.42, 11, 0.05, Color(dark, 0.32))                # eye sockets
+	# Facial hair goes under the mouth and eyes.
+	if facial == 3:                                                              # a few days' stubble
+		_face_beard(img, Color(hair, 0.32), 0.56, 52, r)
+	elif facial == 2:                                                            # full beard
+		_face_beard(img, hair, 0.55, 54, r)
+		for sg in [-1.0, 1.0]:
+			_face_area(img, _fx(sg * 48 - (6 if sg > 0 else 0)), _fx(sg * 48 + (0 if sg > 0 else 6)), 0.38, 0.62, hair)
+	# Eyes: whites, iris, pupil glint-free (it's a PS2), a lash line over them, lower lid.
+	var iris := Color(0.2, 0.12, 0.06) if r.randf() < 0.85 else Color(0.36, 0.28, 0.14)
+	for sg in [-1.0, 1.0]:
+		var ex: float = sg * 16.0
+		_face_oval(img, ex, 0.435, 6.5, 0.022, Color(0.86, 0.83, 0.78))
+		_face_oval(img, ex + 0.3, 0.435, 2.6, 0.024, iris)
+		_face_area(img, _fx(ex - 0.6), _fx(ex + 0.9), 0.43, 0.442, Color(0.04, 0.03, 0.03))
+		var lash := Color(0.07, 0.05, 0.05) if woman else Color(dark, 0.9)
+		_face_area(img, _fx(ex - 7 - (2 if woman and sg < 0 else 0)), _fx(ex + 7 + (2 if woman and sg > 0 else 0)), 0.405, 0.42 + (0.008 if woman else 0.0), lash)
+		_face_area(img, _fx(ex - 5), _fx(ex + 5), 0.455, 0.463, Color(dark, 0.35))
+		# Brows, a little arched: thicker on men.
+		var brow := Color(0.08, 0.06, 0.05) if woman else hair
+		_face_area(img, _fx(ex - 8 * sg), _fx(ex + 1 * sg), 0.36, 0.36 + (0.014 if woman else 0.024), brow)
+		_face_area(img, _fx(ex + 1 * sg), _fx(ex + 9 * sg), 0.355, 0.355 + (0.014 if woman else 0.02), brow)
+		if old:   # crow's feet and bags under the eyes
+			_face_area(img, _fx(ex - 6), _fx(ex + 6), 0.48, 0.488, Color(dark, 0.4))
+			_face_area(img, _fx(sg * 26), _fx(sg * 29), 0.42, 0.45, Color(dark, 0.3))
+	if old:
+		for v in [0.27, 0.3, 0.33]:
+			_face_area(img, _fx(-16), _fx(16), v, v + 0.008, Color(dark, 0.3))
+		for sg in [-1.0, 1.0]:      # lines from nose to mouth
+			_face_area(img, _fx(sg * 10), _fx(sg * 11.5), 0.54, 0.64, Color(dark, 0.35))
+	# Nose: lit bridge, shaded side, the shadow under it, nostrils.
+	_face_area(img, _fx(-1.5), _fx(1.5), 0.42, 0.53, Color(light, 0.3))
+	_face_area(img, _fx(2.5), _fx(5), 0.44, 0.535, Color(shadow, 0.35))
+	_face_area(img, _fx(-5), _fx(5), 0.535, 0.552, Color(dark, 0.4))
+	for sg in [-1.0, 1.0]:
+		_face_oval(img, sg * 3.2, 0.535, 1.4, 0.01, dark)
+	# Mouth: upper lip in shade, the line, a fuller lighter lower lip, the dip under it.
+	_face_area(img, _fx(-7), _fx(7), 0.6, 0.613, Color(lips.r * 0.85, lips.g * 0.85, lips.b * 0.85))
+	_face_area(img, _fx(-8), _fx(8), 0.613, 0.622, Color(dark.r * 0.7, dark.g * 0.7, dark.b * 0.7))
+	_face_oval(img, 0, 0.632, 6.5, 0.014, lips)
+	_face_area(img, _fx(-4), _fx(4), 0.652, 0.664, Color(shadow, 0.35))
+	if facial == 1 or facial == 2:                                               # mustache
+		_face_oval(img, 0, 0.585, 10, 0.024, hair)
+		for sg in [-1.0, 1.0]:
+			_face_area(img, _fx(sg * 9 - (2 if sg > 0 else 0)), _fx(sg * 9 + (0 if sg > 0 else 2)), 0.585, 0.625, hair)
+	# Hair, when nothing's covering the head: round the top and the back, down to the ears,
+	# strand by strand a shade lighter or darker. Old men's can be just a fringe round the back.
+	if not covered:
+		for x in 256:
+			var deg := absf((x / 256.0 - 0.5) * 360.0)
+			var col := hair * (0.82 if x % 3 == 0 else (1.08 if x % 5 == 0 else 1.0))
+			col.a = 1.0
+			var top := 0.0 if not bald else (0.3 if deg > 70.0 else 1.0)
+			var line := 0.25 + 0.04 * pow(clampf(deg / 55.0, 0.0, 1.0), 2.0)       # hairline
+			if deg > 55.0:
+				line = 0.5 if deg < 95.0 else 0.72                                   # temples/ears, nape
+			if woman:
+				line = 0.24 + 0.04 * pow(clampf(deg / 50.0, 0.0, 1.0), 2.0) if deg < 50.0 else (0.62 if deg < 85.0 else 0.95)
+			if bald and deg <= 70.0:
+				continue
+			_face_area(img, x, x + 1, top, line, col)
+	var m := PS2.material(Color.WHITE, ImageTexture.create_from_image(img), false, 1.0, 0.5)
 	_mats[key] = m
 	return m
+
+
+## Face-painting helpers, in degrees round from the front and v down the head.
+func _fx(deg: float) -> int:
+	return roundi(128.0 + deg / 360.0 * 256.0)
+
+
+func _face_area(img: Image, x0: int, x1: int, v0: float, v1: float, col: Color) -> void:
+	if x1 < x0:
+		var t := x0
+		x0 = x1
+		x1 = t
+	var rect := Rect2i(x0, roundi(v0 * 128.0), maxi(x1 - x0, 1), maxi(roundi(v1 * 128.0) - roundi(v0 * 128.0), 1))
+	rect = rect.intersection(Rect2i(0, 0, 256, 128))
+	if rect.size.x <= 0 or rect.size.y <= 0:
+		return
+	if col.a >= 0.999:
+		img.fill_rect(rect, col)
+		return
+	var src := Image.create(rect.size.x, rect.size.y, false, Image.FORMAT_RGBA8)
+	src.fill(col)
+	img.blend_rect(src, Rect2i(Vector2i.ZERO, rect.size), rect.position)
+
+
+func _face_oval(img: Image, deg: float, v: float, rdeg: float, rv: float, col: Color) -> void:
+	var cx := 128.0 + deg / 360.0 * 256.0
+	var cy := v * 128.0
+	var rx := rdeg / 360.0 * 256.0
+	var ry := maxf(rv * 128.0, 0.5)
+	for y in range(floori(cy - ry), ceili(cy + ry) + 1):
+		var k := 1.0 - pow((y + 0.5 - cy) / ry, 2.0)
+		if k <= 0.0:
+			continue
+		var hw := rx * sqrt(k)
+		var x0 := roundi(cx - hw)
+		var x1 := roundi(cx + hw)
+		if x1 > x0:
+			_face_area(img, x0, x1, y / 128.0, (y + 1) / 128.0, col)
+
+
+## Beard or stubble over the jaw, chin and the lower cheeks, ragged at the top edge.
+func _face_beard(img: Image, col: Color, v0: float, width: float, r: RandomNumberGenerator) -> void:
+	for x in range(_fx(-width), _fx(width)):
+		var deg := absf((x / 256.0 - 0.5) * 360.0)
+		var top := v0 - 0.1 * pow(deg / width, 2.0) + r.randf_range(-0.012, 0.012)
+		if deg < 12.0:
+			top = maxf(top, 0.6 if col.a < 0.999 else 0.64)    # keep the mouth clear
+		var c := col
+		if col.a >= 0.999:
+			c = col * (0.85 if x % 2 == 0 else 1.0)
+			c.a = 1.0
+		_face_area(img, x, x + 1, top, 0.92, c)
 
 
 ## Red-and-white checked shemagh cloth.
@@ -413,7 +705,7 @@ func _shemagh_mat() -> Material:
 
 
 func _spawn_person(p: Dictionary) -> void:
-	var seg := _random_seg()
+	var seg := _random_seg(1.0)
 	if seg.is_empty():
 		p.road = -1
 		(p.node as Node3D).visible = false
@@ -424,7 +716,7 @@ func _spawn_person(p: Dictionary) -> void:
 	p.b = seg[1]
 	p.t = _rng.randf()
 	p.dir = 1 if _rng.randf() < 0.5 else -1
-	p.side = 1.0 if _rng.randf() < 0.5 else -1.0
+	p.side = _pick_side(seg)
 	p.walk = _rng.randf_range(1.0, 1.55)
 	p.speed = p.walk
 	p.pause = _rng.randf_range(2.0, 12.0) if _rng.randf() < 0.25 else 0.0
@@ -438,6 +730,16 @@ func _spawn_person(p: Dictionary) -> void:
 		(p.node as Node3D).visible = false
 		return
 	p.pos = spot
+	# Some are already standing about by the shops and doorways.
+	if _rng.randf() < 0.3:
+		var wall := _wall_spot(p)
+		if wall != Vector2.INF:
+			p.pos = wall
+			p.goal = wall
+			p.state = "loiter"
+			p.timer = _rng.randf_range(4.0, 25.0)
+			var d := ((p.b as Vector2) - (p.a as Vector2)).normalized()
+			p.yaw = atan2(-d.y * p.side, d.x * p.side) + _rng.randf_range(-0.8, 0.8)   # looking out at the street
 	(p.node as Node3D).visible = true
 
 
@@ -535,6 +837,19 @@ func _update_person(p: Dictionary, delta: float, pp: Vector2, cars: Dictionary) 
 			p.timer -= delta
 			if p.timer <= 0.0:
 				_rejoin_path(p)
+		"loiter":
+			# Walk over to the wall, then stand there: a look in the window, a chat, a wait.
+			var to: Vector2 = (p.goal as Vector2) - pos
+			if to.length() > 0.25:
+				want = p.walk * 0.8
+				fwd = to.normalized()
+			else:
+				want = 0.0
+				var d2: Vector2 = d * float(p.side)
+				fwd = Vector2(d2.y, -d2.x).rotated(sin(p.phase * 0.07 + p.timer * 0.2) * 0.6)   # facing the street
+				p.timer -= delta
+				if p.timer <= 0.0:
+					_rejoin_path(p)
 		"cross", "rejoin":
 			want = p.walk * (1.2 if p.state == "cross" else 1.0)
 			var to: Vector2 = (p.goal as Vector2) - pos
@@ -552,8 +867,14 @@ func _update_person(p: Dictionary, delta: float, pp: Vector2, cars: Dictionary) 
 				want = 0.0
 			else:
 				want = p.walk
-				if _rng.randf() < 0.012 * delta:
-					p.pause = _rng.randf_range(3.0, 14.0)
+				if _rng.randf() < 0.02 * delta:
+					var wall := _wall_spot(p) if _rng.randf() < 0.6 else Vector2.INF
+					if wall != Vector2.INF:
+						p.state = "loiter"         # over to a shopfront or doorway for a bit
+						p.goal = wall
+						p.timer = _rng.randf_range(4.0, 18.0)
+					else:
+						p.pause = _rng.randf_range(3.0, 14.0)
 				elif w <= 16.0 and _rng.randf() < 0.035 * delta and pos.distance_to(pp) > 10.0:
 					var other: Vector2 = a.lerp(b, clampf(p.t, 0.0, 1.0)) - right * float(p.side) * _walk_off(p.road)
 					other += d * p.dir * _rng.randf_range(1.0, 5.0)
@@ -598,6 +919,7 @@ func _update_person(p: Dictionary, delta: float, pp: Vector2, cars: Dictionary) 
 	var run_k := clampf((float(p.speed) - 1.8) / 2.5, 0.0, 1.0)
 	p.phase += p.speed * delta * lerpf(4.2, 2.9, run_k)
 	var swing := clampf(p.speed / 1.3, 0.0, 1.0) * lerpf(0.55, 1.0, run_k)
+	var stride := swing * (lerpf(0.6, 0.85, run_k) if p.long else 1.0)
 	var body: Node3D = p.body
 	var startled: bool = p.state == "flee" and p.startle > 0.0
 	if body:
@@ -606,9 +928,35 @@ func _update_person(p: Dictionary, delta: float, pp: Vector2, cars: Dictionary) 
 		body.position.y = lerpf(body.position.y, absf(sin(p.phase)) * 0.08 * run_k + hop, 1.0 - exp(-20.0 * delta))
 	var legs: Array = p.legs
 	var arms: Array = p.arms
+	var knees: Array = p.knees
+	var elbows: Array = p.elbows
+	var moving := clampf(p.speed / 1.3, 0.0, 1.0)
 	for i in legs.size():
-		(legs[i] as Node3D).rotation.x = sin(p.phase + PI * i) * swing
+		var ph: float = p.phase + PI * i
+		(legs[i] as Node3D).rotation.x = sin(ph) * stride + 0.2 * run_k
+		if i < knees.size():
+			# The knee folds as the leg swings through, more so at a run; locked on the plant.
+			var fold := maxf(0.0, cos(ph)) * lerpf(0.75, 1.6, run_k) + 0.08 * run_k
+			(knees[i] as Node3D).rotation.x = -fold * moving
+	if body:
+		body.rotation.y = sin(p.phase) * 0.07 * moving            # hips and shoulders twisting
 	var now := Time.get_ticks_msec() * 0.001
+	# Head: looking about while stood still, eyes on the car that nearly hit them, or just
+	# glancing around now and then as they walk.
+	if p.head != null:
+		var hd: Node3D = p.head
+		var look_yaw := 0.0
+		var look_down := 0.0
+		if p.state == "shaken" or startled:
+			look_yaw = 0.0
+		elif _standing(p):
+			look_yaw = sin(now * 0.35 + p.look_off) * 0.55 + sin(now * 0.9 + p.look_off * 2.0) * 0.15
+			look_down = 0.08 + sin(now * 0.5 + p.look_off) * 0.06
+		else:
+			look_yaw = sin(now * 0.23 + p.look_off) * 0.3 * clampf(sin(now * 0.11 + p.look_off) * 2.0, 0.0, 1.0)
+		look_yaw -= (body.rotation.y if body else 0.0)
+		hd.rotation.y = lerpf(hd.rotation.y, look_yaw, 1.0 - exp(-4.0 * delta))
+		hd.rotation.x = lerpf(hd.rotation.x, look_down - 0.15 * run_k, 1.0 - exp(-4.0 * delta))
 	for i in arms.size():
 		var arm: Node3D = arms[i]
 		var target: float
@@ -626,6 +974,23 @@ func _update_person(p: Dictionary, delta: float, pp: Vector2, cars: Dictionary) 
 		else:
 			target = -sin(p.phase + PI * i) * swing * lerpf(0.8, 1.1, run_k) + 0.35 * run_k
 		arm.rotation.x = lerpf(arm.rotation.x, target, 1.0 - exp(-18.0 * delta))
+		if i < elbows.size():
+			# Elbows: soft and a little bent walking, near a right angle sprinting, raised to
+			# shake a fist or gesture while talking.
+			var bend := 0.15 + 0.3 * moving * (1.0 - run_k) + 1.35 * run_k
+			if startled:
+				bend = 1.2
+			elif p.state == "shaken" and i == 1:
+				bend = 1.3 if p.man else 0.9
+			elif p.state == "path" and p.pause > 0.0 and i == 1:
+				bend = 1.1
+			var el: Node3D = elbows[i]
+			el.rotation.x = lerpf(el.rotation.x, bend, 1.0 - exp(-14.0 * delta))
+
+
+## Standing about: paused for a chat, or stood by a wall.
+func _standing(p: Dictionary) -> bool:
+	return (p.state == "path" and p.pause > 0.0) or (p.state == "loiter" and ((p.goal as Vector2) - (p.pos as Vector2)).length() <= 0.25)
 
 
 ## Back onto the street after crossing or running: the nearest point of the segment, on
@@ -656,22 +1021,33 @@ func _next_segment(p: Dictionary) -> void:
 		if Vector2(pts[i - 1][0], pts[i - 1][1]).is_equal_approx(a) and Vector2(pts[i][0], pts[i][1]).is_equal_approx(b):
 			idx = i
 			break
+	# Where the buildings stop and the open desert starts, turn back into town.
+	var here := _frontage([a, b, p.road])
+	var in_town := maxf(here.x, here.y) > 0.1
 	if p.t > 1.0:
-		if idx >= 1 and idx + 1 < pts.size():
+		var nb := Vector2(pts[idx + 1][0], pts[idx + 1][1]) if idx >= 1 and idx + 1 < pts.size() else Vector2.INF
+		if nb != Vector2.INF and not (in_town and _bare([b, nb, p.road], p.side)):
 			p.a = b
-			p.b = Vector2(pts[idx + 1][0], pts[idx + 1][1])
+			p.b = nb
 			p.t = 0.0
 		else:
 			p.t = 1.0
 			p.dir = -1
 	else:
-		if idx >= 2:
+		var na := Vector2(pts[idx - 2][0], pts[idx - 2][1]) if idx >= 2 else Vector2.INF
+		if na != Vector2.INF and not (in_town and _bare([na, a, p.road], p.side)):
 			p.b = a
-			p.a = Vector2(pts[idx - 2][0], pts[idx - 2][1])
+			p.a = na
 			p.t = 1.0
 		else:
 			p.t = 0.0
 			p.dir = 1
+
+
+## No buildings at all along this side of the segment (or the other).
+func _bare(seg: Array, side: float) -> bool:
+	var f := _frontage(seg)
+	return (f.x if side > 0.0 else f.y) < 0.05 and maxf(f.x, f.y) < 0.1
 
 
 # --- Dogs and cats ---------------------------------------------------------------------------
@@ -752,7 +1128,7 @@ func _build_animal(a: Dictionary) -> void:
 
 
 func _spawn_animal(a: Dictionary) -> void:
-	var seg := _random_seg()
+	var seg := _random_seg(0.6 if a.kind == "cats" else 0.0)
 	a.live = false
 	(a.node as Node3D).visible = false
 	if seg.is_empty():
@@ -761,7 +1137,7 @@ func _spawn_animal(a: Dictionary) -> void:
 	var w: float = roads[ri]["w"]
 	var ab: Vector2 = (seg[1] as Vector2) - (seg[0] as Vector2)
 	var d := ab.normalized()
-	var side := 1.0 if _rng.randf() < 0.5 else -1.0
+	var side := _pick_side(seg) if a.kind == "cats" else (1.0 if _rng.randf() < 0.5 else -1.0)
 	# Cats keep to the walls; dogs lie about anywhere along the edge of the road.
 	var off := w * 0.5 + (2.0 if a.kind == "cats" else _rng.randf_range(-0.5, 1.8))
 	var p: Vector2 = (seg[0] as Vector2).lerp(seg[1], _rng.randf()) + Vector2(-d.y, d.x) * side * off
