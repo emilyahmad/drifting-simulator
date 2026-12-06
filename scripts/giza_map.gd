@@ -159,34 +159,59 @@ func _build_roads() -> void:
 
 const PALM_SCENE := "res://palm-tree.glb"
 const PALM_VARIANTS := ["M_Palm_P2_31", "M_Palm_P2_30", "M_Palm_P2_15", "M_Palm_P2_13", "M_Palm_P2_5", "M_Palm_P2_2"]
-const PALM_SPACING := 24.0        # along each side of a main road
-const PALM_SPACING_SMALL := 40.0  # smaller streets: only where there's open ground beside them
-const PALM_GAP := 9.0             # min distance between two palms
+# Palms grow in groves: a slow noise field says where. Inside a grove they stand close along the
+# roads, in clumps of two to four, and fill open ground nearby; between groves the roads are bare
+# or have the odd lone palm.
+const PALM_SPACING := 9.0         # along a road, deep in a grove
+const PALM_SPACING_BARE := 60.0   # along a road, between groves
+const PALM_GAP := 3.2             # min distance between two palms
+const GROVES := 320               # tries at a grove in open ground
+const SHRUBS_PER_TILE := 1400     # tries at a desert plant per 250 m tile
+const FAR_SHRUBS := 260.0
 const PALM_ROAD_CLEAR := 1.3      # trunk at least this far outside any road's edge
-const FAR_PALMS := 0.0
+const FAR_PALMS := 450.0
 
 func _palms() -> void:
 	var variants := _palm_variants()
 	if variants.is_empty():
 		return
-	# Spots: on the pavement along the main roads, both sides, and in open ground beside the
-	# smaller streets; never on any road (junctions and bends included), in a building, or by
-	# the monuments, and not bunched up.
+	# Spots: along the roads and in open ground, thick in the groves and sparse between them;
+	# never on any road (junctions and bends included), in a building, or by the monuments.
 	var road_grid := _road_grid()
+	var grove := FastNoiseLite.new()
+	grove.seed = 4141
+	grove.frequency = 1.0 / 170.0
+	grove.fractal_octaves = 2
+	var density := func(p: Vector2) -> float:     # 0 bare .. 1 deep in a grove
+		return smoothstep(0.05, 0.4, grove.get_noise_2d(p.x, p.y))
 	var taken := {}         # 8 m cell -> [Vector2]
 	var by_tile := {}       # Vector2i -> [[Vector2 spot, int variant], ...]
-	var n := 0
+	var all: Array[Vector2] = []
+	var put := func(p: Vector2) -> bool:
+		if not _palm_ok(p, road_grid, taken):
+			return false
+		var t := Vector2i(floori(p.x / CHUNK), floori(p.y / CHUNK))
+		if not by_tile.has(t):
+			by_tile[t] = []
+		by_tile[t].append([p, _rng.randi() % variants.size()])
+		all.append(p)
+		return true
+	# A clump: the palm and up to three more leaning in around it.
+	var clump := func(p: Vector2, extra: int) -> void:
+		if not put.call(p):
+			return
+		for k in extra:
+			var a := _rng.randf() * TAU
+			put.call(p + Vector2(cos(a), sin(a)) * _rng.randf_range(3.4, 6.0))
 	for r in _roads:
 		var w: float = r["w"]
 		if w < 6.0:
 			continue
 		var main := w >= 8.5
 		var hw := w * 0.5
-		var step := PALM_SPACING if main else PALM_SPACING_SMALL
-		var off := hw + (1.7 if main else 3.5)
 		var pts: Array = r["p"]
 		for side in [1.0, -1.0]:
-			var next := _rng.randf_range(4.0, step)
+			var next := _rng.randf_range(2.0, PALM_SPACING)
 			var acc := 0.0
 			for i in range(1, pts.size()):
 				var a := Vector2(pts[i - 1][0], pts[i - 1][1])
@@ -198,15 +223,26 @@ func _palms() -> void:
 				var nrm: Vector2 = Vector2(-dir.y, dir.x) * side
 				while next <= acc + l:
 					var at := a + dir * (next - acc)
-					next += step * _rng.randf_range(0.8, 1.2)
-					var p: Vector2 = at + nrm * off
-					if _palm_ok(p, road_grid, taken):
-						var t := Vector2i(floori(p.x / CHUNK), floori(p.y / CHUNK))
-						if not by_tile.has(t):
-							by_tile[t] = []
-						by_tile[t].append([p, n % variants.size()])
-						n += 1
+					var g: float = density.call(at)
+					next += lerpf(PALM_SPACING_BARE, PALM_SPACING, g) * _rng.randf_range(0.6, 1.4)
+					if g < 0.15 and not main:
+						continue
+					var off := hw + (1.7 if main else 3.5) + (_rng.randf_range(0.0, 2.5) if g > 0.5 else 0.0)
+					var extra := 0
+					if g > 0.45 and _rng.randf() < 0.55:
+						extra = 1 + _rng.randi() % 3
+					clump.call(at + nrm * off, extra)
 				acc += l
+	# Groves in open ground: a ragged patch of clumps where the field is thick.
+	for gi in GROVES:
+		var c := Vector2(_rng.randf_range(-half, half), _rng.randf_range(-half, half))
+		var g: float = density.call(c)
+		if g < 0.5:
+			continue
+		for k in 3 + int(g * 9.0):
+			var a := _rng.randf() * TAU
+			clump.call(c + Vector2(cos(a), sin(a)) * _rng.randf_range(0.0, 26.0), _rng.randi() % 3)
+	_shrubs(road_grid, density, all)
 	for t in by_tile:
 		var spots: Array = by_tile[t]
 		for vi in variants.size():
@@ -255,6 +291,123 @@ func _road_grid() -> Dictionary:
 						grid[k] = []
 					grid[k].append([a, b, hw])
 	return grid
+
+
+## Desert plants, PS2 low-poly: dusty green bushes, dry camel-thorn mounds, yellow grass tufts
+## and spiky aloes. Thick round the palm groves and on the road verges inside them, a scattering
+## everywhere else there's open ground.
+func _shrubs(road_grid: Dictionary, density: Callable, palms: Array[Vector2]) -> void:
+	var kinds := [_shrub_mesh(0), _shrub_mesh(1), _shrub_mesh(2), _shrub_mesh(3)]
+	var per_tile := {}      # Vector2i -> [Array[Transform3D] per kind]
+	var add := func(p: Vector2, kind: int) -> void:
+		if p.abs().x > half - 20.0 or p.abs().y > half - 20.0 or _near_landmark(p, 10.0) or is_occupied(p):
+			return
+		var segs = road_grid.get(Vector2i(floori(p.x / 16.0), floori(p.y / 16.0)))
+		if segs != null:
+			for sg in segs:
+				var q := Geometry2D.get_closest_point_to_segment(p, sg[0], sg[1])
+				if p.distance_to(q) < float(sg[2]) + 0.8:
+					return
+		var t := Vector2i(floori(p.x / CHUNK), floori(p.y / CHUNK))
+		if not per_tile.has(t):
+			per_tile[t] = [[], [], [], []]
+		var sc := _rng.randf_range(0.9, 1.7)
+		var b := Basis(Vector3.UP, _rng.randf() * TAU).scaled(Vector3(sc, sc * _rng.randf_range(0.8, 1.2), sc))
+		per_tile[t][kind].append(Transform3D(b, Vector3(p.x, 0, p.y)))
+	var pick := func(g: float) -> int:          # greener in the groves, drier out of them
+		var r := _rng.randf()
+		if g > 0.4:
+			return 0 if r < 0.45 else (2 if r < 0.75 else (3 if r < 0.9 else 1))
+		return 1 if r < 0.4 else (2 if r < 0.8 else (0 if r < 0.9 else 3))
+	# Round the foot of the palms.
+	for p in palms:
+		for k in _rng.randi() % 4:
+			var a := _rng.randf() * TAU
+			add.call(p + Vector2(cos(a), sin(a)) * _rng.randf_range(1.0, 3.5), pick.call(1.0))
+	# Everywhere else: tried at random, kept by how green the spot is.
+	var tiles := ceili(half * 2.0 / CHUNK)
+	for tx in tiles:
+		for tz in tiles:
+			for k in SHRUBS_PER_TILE:
+				var p := Vector2(-half + (tx + _rng.randf()) * CHUNK, -half + (tz + _rng.randf()) * CHUNK)
+				var g: float = density.call(p)
+				if _rng.randf() > 0.08 + 0.5 * g:
+					continue
+				add.call(p, pick.call(g))
+	var mat := PS2.material(Color.WHITE, null, true, 1.0, 0.0)
+	var n := 0
+	for t in per_tile:
+		for kind in 4:
+			var xs: Array = per_tile[t][kind]
+			if xs.is_empty():
+				continue
+			var mm := MultiMesh.new()
+			mm.transform_format = MultiMesh.TRANSFORM_3D
+			mm.mesh = kinds[kind]
+			mm.instance_count = xs.size()
+			for k in xs.size():
+				mm.set_instance_transform(k, xs[k])
+			n += xs.size()
+			var mmi := MultiMeshInstance3D.new()
+			mmi.multimesh = mm
+			mmi.material_override = mat
+			mmi.visibility_range_end = FAR_SHRUBS
+			mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			add_child(mmi)
+	print("desert plants: ", n)
+
+
+## 0 green bush, 1 dry camel-thorn, 2 grass tuft, 3 aloe. Vertex-coloured, a few dozen tris each.
+func _shrub_mesh(kind: int) -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 99 + kind
+	var tri := func(a: Vector3, b: Vector3, c: Vector3, col: Color, both: bool) -> void:
+		var nrm := (b - a).cross(c - a).normalized()
+		if nrm.y < 0.0:
+			nrm = -nrm
+		for v in ([a, b, c, a, c, b] if both else [a, b, c]):
+			st.set_color(col)
+			st.set_normal(nrm.lerp(Vector3.UP, 0.5).normalized())
+			st.add_vertex(v)
+	var lump := func(c: Vector3, r: Vector3, col: Color) -> void:     # a 6-sided low-poly blob
+		var ring: Array[Vector3] = []
+		for k in 6:
+			var t := TAU * k / 6.0
+			ring.append(c + Vector3(cos(t) * r.x, 0, sin(t) * r.z))
+		var top := c + Vector3(0, r.y, 0)
+		var bot := c - Vector3(0, r.y * 0.6, 0)
+		for k in 6:
+			var a := ring[k]
+			var b := ring[(k + 1) % 6]
+			var shade := 0.85 + 0.15 * cos(TAU * k / 6.0)
+			tri.call(top, b, a, Color(col.r * shade, col.g * shade, col.b * shade), false)
+			tri.call(bot, a, b, col.darkened(0.35), false)
+	match kind:
+		0:
+			for k in 3:
+				var t := TAU * k / 3.0
+				lump.call(Vector3(cos(t) * 0.35, 0.45, sin(t) * 0.35), Vector3(0.55, 0.45, 0.55), Color(0.36, 0.45, 0.22).lerp(Color(0.5, 0.52, 0.28), rng.randf()))
+			lump.call(Vector3(0, 0.75, 0), Vector3(0.45, 0.35, 0.45), Color(0.42, 0.5, 0.26))
+		1:
+			lump.call(Vector3(0, 0.25, 0), Vector3(0.7, 0.3, 0.7), Color(0.55, 0.5, 0.33))
+			lump.call(Vector3(0.25, 0.4, 0.1), Vector3(0.4, 0.25, 0.4), Color(0.48, 0.46, 0.3))
+		2:
+			for k in 9:
+				var t := TAU * k / 9.0 + rng.randf() * 0.4
+				var out := Vector3(cos(t), 0, sin(t))
+				var side := Vector3(-out.z, 0, out.x) * 0.05
+				var tip := out * rng.randf_range(0.25, 0.5) + Vector3(0, rng.randf_range(0.5, 0.85), 0)
+				tri.call(-side, side, tip, Color(0.72, 0.66, 0.36).lerp(Color(0.55, 0.58, 0.3), rng.randf()), true)
+		3:
+			for k in 10:
+				var t := TAU * k / 10.0 + rng.randf() * 0.3
+				var out := Vector3(cos(t), 0, sin(t))
+				var side := Vector3(-out.z, 0, out.x) * 0.09
+				var tip := out * rng.randf_range(0.45, 0.7) + Vector3(0, rng.randf_range(0.35, 0.75), 0)
+				tri.call(-side + Vector3(0, 0.05, 0), side + Vector3(0, 0.05, 0), tip, Color(0.33, 0.48, 0.42).lerp(Color(0.42, 0.52, 0.36), rng.randf()), true)
+	return st.commit()
 
 
 func _palm_ok(p: Vector2, road_grid: Dictionary, taken: Dictionary) -> bool:
@@ -345,16 +498,50 @@ const BRICK := [Color(0.7, 0.4, 0.3), Color(0.64, 0.36, 0.27), Color(0.76, 0.47,
 const STONE := Color(0.84, 0.74, 0.56)
 const ROOF_SHADE := 0.82
 const MOSQUE_GREEN := Color(0.3, 0.62, 0.5)
+const FLOOR := 3.2
+
+## Building styles, after what you see on Egypt's streets:
+##   BRICK      the unfinished red-brick infill between grey concrete floor slabs, rebar left
+##              sticking out of the roof for the next storey (most of Giza's blocks)
+##   PLAIN      plastered apartment block: balconies, satellite dishes, shops at street level
+##   KHEDIVIAL  downtown Cairo's 19th/early-20th century blocks: ochre and cream, a heavy cornice,
+##              a band over the shopfronts, balconies on every floor
+##   ISLAMIC    old Cairo house: whitewash, wooden mashrabiya oriels, crenellated parapet
+##   ABLAQ      Mamluk striped masonry, courses of red and pale stone, crenellations
+##   NUBIAN     low village house of Upper Egypt: bright colours, painted trim, little roof domes
+##   MODERN     glass-toned tower with a plant room on top
+enum Style { BRICK, PLAIN, KHEDIVIAL, ISLAMIC, ABLAQ, NUBIAN, MODERN }
+const KHEDIVIAL := [Color(0.93, 0.82, 0.6), Color(0.9, 0.74, 0.58), Color(0.95, 0.88, 0.72), Color(0.86, 0.7, 0.52), Color(0.88, 0.78, 0.68)]
+const NUBIAN := [Color(0.32, 0.52, 0.78), Color(0.95, 0.76, 0.36), Color(0.9, 0.56, 0.5), Color(0.96, 0.95, 0.9), Color(0.55, 0.75, 0.62)]
+const NUBIAN_TRIM := [Color(0.96, 0.95, 0.9), Color(0.2, 0.35, 0.7), Color(0.85, 0.35, 0.25), Color(0.95, 0.8, 0.3)]
+const WHITEWASH := Color(0.93, 0.9, 0.82)
+const WOOD := Color(0.36, 0.23, 0.14)
+const ABLAQ_RED := Color(0.68, 0.4, 0.3)
+const ABLAQ_PALE := Color(0.9, 0.82, 0.66)
+const CONCRETE := Color(0.62, 0.62, 0.6)
+const REBAR := Color(0.32, 0.2, 0.15)
+const GLASS := [Color(0.42, 0.55, 0.62), Color(0.5, 0.58, 0.6), Color(0.38, 0.46, 0.52)]
+const SHOP := Color(0.3, 0.31, 0.33)
+const AWNINGS := [Color(0.8, 0.2, 0.18), Color(0.2, 0.45, 0.75), Color(0.2, 0.6, 0.35), Color(0.9, 0.7, 0.15), Color(0.92, 0.9, 0.84)]
+const IRON := Color(0.16, 0.16, 0.17)
+const DOMES := [MOSQUE_GREEN, Color(0.9, 0.86, 0.76), Color(0.3, 0.55, 0.62), Color(0.78, 0.7, 0.52)]
+const FAR_DETAIL := 550.0      # balconies, oriels, dishes, rebar... stop drawing past this
 
 # The tile being built: plain member arrays, appended to in place, flushed into a mesh and a
-# collision shape whenever the (tile-sorted) buildings move on to the next tile.
+# collision shape whenever the (tile-sorted) buildings move on to the next tile. Small detail goes
+# to a second set (_detail on), drawn only up close and never solid.
 var _v := PackedVector3Array()
 var _n := PackedVector3Array()
 var _c := PackedColorArray()
 var _uv := PackedVector2Array()
 var _f := PackedVector3Array()
+var _dv := PackedVector3Array()
+var _dn := PackedVector3Array()
+var _dc := PackedColorArray()
+var _detail := false
 var _mat: ShaderMaterial
 var _body: StaticBody3D
+const PLAIN_UV := Vector2(0.03, 0.03)
 
 
 ## One triangle into the current tile, wound so its front face points along `n`; optionally solid.
@@ -367,6 +554,17 @@ func _ctri(n: Vector3, a: Vector3, b: Vector3, c: Vector3, col: Color,
 		var tu := ub
 		ub = uc
 		uc = tu
+	if _detail:
+		_dv.push_back(a)
+		_dv.push_back(b)
+		_dv.push_back(c)
+		_dn.push_back(n)
+		_dn.push_back(n)
+		_dn.push_back(n)
+		_dc.push_back(col)
+		_dc.push_back(col)
+		_dc.push_back(col)
+		return
 	_v.push_back(a)
 	_v.push_back(b)
 	_v.push_back(c)
@@ -385,24 +583,20 @@ func _ctri(n: Vector3, a: Vector3, b: Vector3, c: Vector3, col: Color,
 		_f.push_back(c)
 
 
+var _stat_verts := 0
+
 func _flush_tile() -> void:
+	if not _dv.is_empty():
+		var uvs := PackedVector2Array()
+		uvs.resize(_dv.size())
+		uvs.fill(PLAIN_UV)
+		_add_mesh(_dv, _dn, _dc, uvs, FAR_DETAIL)
+		_dv = PackedVector3Array()
+		_dn = PackedVector3Array()
+		_dc = PackedColorArray()
 	if _v.is_empty():
 		return
-	var arrays := []
-	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = _v
-	arrays[Mesh.ARRAY_NORMAL] = _n
-	arrays[Mesh.ARRAY_COLOR] = _c
-	arrays[Mesh.ARRAY_TEX_UV] = _uv
-	var mesh := ArrayMesh.new()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-	var mi := MeshInstance3D.new()
-	mi.mesh = mesh
-	mi.material_override = _mat
-	mi.visibility_range_end = FAR_BUILDINGS
-	mi.visibility_range_end_margin = 100.0
-	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	add_child(mi)
+	_add_mesh(_v, _n, _c, _uv, FAR_BUILDINGS)
 	if not _f.is_empty():
 		var shape := ConcavePolygonShape3D.new()
 		shape.backface_collision = true
@@ -417,6 +611,25 @@ func _flush_tile() -> void:
 	_f = PackedVector3Array()
 
 
+func _add_mesh(v: PackedVector3Array, n: PackedVector3Array, c: PackedColorArray, uv: PackedVector2Array, far: float) -> void:
+	_stat_verts += v.size()
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = v
+	arrays[Mesh.ARRAY_NORMAL] = n
+	arrays[Mesh.ARRAY_COLOR] = c
+	arrays[Mesh.ARRAY_TEX_UV] = uv
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.material_override = _mat
+	mi.visibility_range_end = far
+	mi.visibility_range_end_margin = 100.0 if far > 1000.0 else 40.0
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(mi)
+
+
 func _shade(col: Color, k: float) -> Color:
 	return Color(col.r * k, col.g * k, col.b * k)
 
@@ -428,26 +641,143 @@ func _wall_shade(n: Vector2) -> float:
 
 ## An axis-aligned box (rooftop tanks, minaret parts) in plain colour, no collision.
 func _cbox(pos: Vector3, size: Vector3, col: Color, solid := false) -> void:
-	var h := size * 0.5
-	var plain := Vector2(0.03, 0.03)
-	var c := [Vector3(-h.x, -h.y, -h.z), Vector3(h.x, -h.y, -h.z), Vector3(h.x, -h.y, h.z), Vector3(-h.x, -h.y, h.z)]
+	_obox(pos, Vector3.RIGHT, Vector3.BACK, size, col, solid)
+
+
+## A box turned to a wall: `u` runs along the wall, `n` points out of it (both level, unit).
+## size = (along, up, out), centred on `pos`.
+## faces: FULL, LITE (no end faces across u: strips and slabs seen face-on) or FRONT (only the
+## outward face along n and the top: things built against a wall). Only thin slabs get a bottom.
+enum Faces { FULL, LITE, FRONT }
+func _obox(pos: Vector3, u: Vector3, n: Vector3, size: Vector3, col: Color, solid := false, faces := Faces.FULL) -> void:
+	var hu := u * size.x * 0.5
+	var hn := n * size.z * 0.5
+	var hy := Vector3(0, size.y * 0.5, 0)
+	var c := [pos - hu - hn, pos + hu - hn, pos + hu + hn, pos - hu + hn]
+	var up := Vector3(0, size.y, 0)
 	for k in 4:
-		var a: Vector3 = pos + c[k]
-		var b: Vector3 = pos + c[(k + 1) % 4]
-		var n := Vector3(b.z - a.z, 0, a.x - b.x).normalized()
-		if n.dot(a + b - pos * 2.0) < 0.0:
-			n = -n
-		var col2 := _shade(col, _wall_shade(Vector2(n.x, n.z)))
-		var up := Vector3(0, size.y, 0)
-		_ctri(n, a, b, b + up, col2, plain, plain, plain, solid)
-		_ctri(n, a, b + up, a + up, col2, plain, plain, plain, solid)
-	var t := [pos + Vector3(-h.x, h.y, -h.z), pos + Vector3(h.x, h.y, -h.z), pos + Vector3(h.x, h.y, h.z), pos + Vector3(-h.x, h.y, h.z)]
-	_ctri(Vector3.UP, t[0], t[1], t[2], col, plain, plain, plain, solid)
-	_ctri(Vector3.UP, t[0], t[2], t[3], col, plain, plain, plain, solid)
+		if (faces == Faces.LITE and k % 2 == 1) or (faces == Faces.FRONT and k != 2):
+			continue
+		var a: Vector3 = c[k] - hy
+		var b: Vector3 = c[(k + 1) % 4] - hy
+		var fn := Vector3(b.z - a.z, 0, a.x - b.x).normalized()
+		if fn.dot(a + b - (pos - hy) * 2.0) < 0.0:
+			fn = -fn
+		var col2 := _shade(col, _wall_shade(Vector2(fn.x, fn.z)))
+		_ctri(fn, a, b, b + up, col2, PLAIN_UV, PLAIN_UV, PLAIN_UV, solid)
+		_ctri(fn, a, b + up, a + up, col2, PLAIN_UV, PLAIN_UV, PLAIN_UV, solid)
+	var t: Array = c.map(func(q): return q + hy)
+	_ctri(Vector3.UP, t[0], t[1], t[2], col, PLAIN_UV, PLAIN_UV, PLAIN_UV, solid)
+	_ctri(Vector3.UP, t[0], t[2], t[3], col, PLAIN_UV, PLAIN_UV, PLAIN_UV, solid)
+	if size.y < 0.3:       # thin slabs (balconies, awnings) are seen from below too
+		var bt: Array = c.map(func(q): return q - hy)
+		var dark := _shade(col, 0.55)
+		_ctri(Vector3.DOWN, bt[0], bt[1], bt[2], dark, PLAIN_UV, PLAIN_UV, PLAIN_UV, false)
+		_ctri(Vector3.DOWN, bt[0], bt[2], bt[3], dark, PLAIN_UV, PLAIN_UV, PLAIN_UV, false)
+
+
+## Thin upright rod (rebar, poles): a three-sided spike, 6 triangles.
+func _spike(base: Vector3, height: float, r: float, col: Color) -> void:
+	var c := [base + Vector3(r, 0, 0), base + Vector3(-r * 0.5, 0, r * 0.87), base + Vector3(-r * 0.5, 0, -r * 0.87)]
+	var up := Vector3(0, height, 0)
+	for k in 3:
+		var a: Vector3 = c[k]
+		var b: Vector3 = c[(k + 1) % 3]
+		var fn := ((a + b) * 0.5 - base).normalized()
+		_ctri(fn, a, b, b + up, col, PLAIN_UV, PLAIN_UV, PLAIN_UV, false)
+		_ctri(fn, a, b + up, a + up, col, PLAIN_UV, PLAIN_UV, PLAIN_UV, false)
+
+
+## A flat panel facing `n` and its back (railings, dishes): 4 triangles.
+func _panel(pos: Vector3, u: Vector3, n: Vector3, w: float, h: float, col: Color) -> void:
+	var hu := u * w * 0.5
+	var hy := Vector3(0, h * 0.5, 0)
+	var q := [pos - hu - hy, pos + hu - hy, pos + hu + hy, pos - hu + hy]
+	var back := _shade(col, 0.8)
+	for side in [1.0, -1.0]:
+		var fn: Vector3 = n * side
+		var cc := _shade(col, _wall_shade(Vector2(fn.x, fn.z))) if side > 0.0 else back
+		_ctri(fn, q[0], q[1], q[2], cc, PLAIN_UV, PLAIN_UV, PLAIN_UV, false)
+		_ctri(fn, q[0], q[2], q[3], cc, PLAIN_UV, PLAIN_UV, PLAIN_UV, false)
+
+
+## Low-poly dome (hemisphere) standing on `base`.
+func _dome(base: Vector3, rad: float, col: Color, segs := 8, rings := 3) -> void:
+	for ri in rings:
+		var a0 := PI * 0.5 * ri / rings
+		var a1 := PI * 0.5 * (ri + 1) / rings
+		for si in segs:
+			var t0 := TAU * si / segs
+			var t1 := TAU * (si + 1) / segs
+			var p00 := base + Vector3(cos(t0) * cos(a0), sin(a0), sin(t0) * cos(a0)) * rad
+			var p10 := base + Vector3(cos(t1) * cos(a0), sin(a0), sin(t1) * cos(a0)) * rad
+			var p01 := base + Vector3(cos(t0) * cos(a1), sin(a1), sin(t0) * cos(a1)) * rad
+			var p11 := base + Vector3(cos(t1) * cos(a1), sin(a1), sin(t1) * cos(a1)) * rad
+			var n := ((p00 + p11) * 0.5 - base).normalized()
+			var c := _shade(col, 0.8 + 0.2 * n.y)
+			_ctri(n, p00, p10, p11, c, PLAIN_UV, PLAIN_UV, PLAIN_UV, false)
+			if ri < rings - 1:
+				_ctri(n, p00, p11, p01, c, PLAIN_UV, PLAIN_UV, PLAIN_UV, false)
+
+
+## Upright prism (`sides`-sided, radius r) from `base` up `height`, with a cap; or a cone if
+## `cone`. For minarets.
+func _prism(base: Vector3, r: float, height: float, sides: int, col: Color, cone := false) -> void:
+	var top := base + Vector3(0, height, 0)
+	for k in sides:
+		var t0 := TAU * k / sides
+		var t1 := TAU * (k + 1) / sides
+		var a := base + Vector3(cos(t0), 0, sin(t0)) * r
+		var b := base + Vector3(cos(t1), 0, sin(t1)) * r
+		var mid := Vector3(cos((t0 + t1) * 0.5), 0, sin((t0 + t1) * 0.5))
+		var c := _shade(col, _wall_shade(Vector2(mid.x, mid.z)))
+		if cone:
+			var n := (mid * height + Vector3(0, r, 0)).normalized()
+			_ctri(n, a, b, top, c, PLAIN_UV, PLAIN_UV, PLAIN_UV, false)
+		else:
+			_ctri(mid, a, b, b + Vector3(0, height, 0), c, PLAIN_UV, PLAIN_UV, PLAIN_UV, false)
+			_ctri(mid, a, b + Vector3(0, height, 0), a + Vector3(0, height, 0), c, PLAIN_UV, PLAIN_UV, PLAIN_UV, false)
+			_ctri(Vector3.UP, top, a + Vector3(0, height, 0), b + Vector3(0, height, 0), col, PLAIN_UV, PLAIN_UV, PLAIN_UV, false)
+
+
+## One band of a wall, z0..z1 high, keeping the window-bay UVs of the whole wall.
+func _wall_band(a: Vector3, b: Vector3, n: Vector3, z0: float, z1: float, col: Color, s: float, l: float, h: float, windows: bool) -> void:
+	var u0 := Vector2(s / 4.0, (h - z0) / FLOOR) if windows else PLAIN_UV
+	var u1 := Vector2((s + l) / 4.0, (h - z0) / FLOOR) if windows else PLAIN_UV
+	var u2 := Vector2((s + l) / 4.0, (h - z1) / FLOOR) if windows else PLAIN_UV
+	var u3 := Vector2(s / 4.0, (h - z1) / FLOOR) if windows else PLAIN_UV
+	var a0 := Vector3(a.x, z0, a.z)
+	var b0 := Vector3(b.x, z0, b.z)
+	var b1 := Vector3(b.x, z1, b.z)
+	var a1 := Vector3(a.x, z1, a.z)
+	_ctri(n, a0, b0, b1, col, u0, u1, u2, true)
+	_ctri(n, a0, b1, a1, col, u0, u2, u3, true)
+
+
+func _pick_style(hv: int, h: float) -> int:
+	var r := (hv / 7) % 100
+	if h < 7.0:
+		if r < 34: return Style.NUBIAN
+		if r < 46: return Style.ISLAMIC
+		if r < 54: return Style.ABLAQ
+		if r < 80: return Style.BRICK
+		return Style.PLAIN
+	if h < 20.0:
+		if r < 38: return Style.BRICK
+		if r < 55: return Style.KHEDIVIAL
+		if r < 66: return Style.ISLAMIC
+		if r < 72: return Style.ABLAQ
+		return Style.PLAIN
+	if h >= 30.0 and r < 30:
+		return Style.MODERN
+	if r < 55:
+		return Style.BRICK
+	if r < 65:
+		return Style.KHEDIVIAL
+	return Style.PLAIN
 
 
 func _build_buildings() -> void:
-	var plain := Vector2(0.03, 0.03)
 	_mat = PS2.material(Color.WHITE, PS2.facade_texture(), true, 1.0, 0.0)
 	_body = StaticBody3D.new()
 	_body.name = "Buildings"
@@ -473,20 +803,32 @@ func _build_buildings() -> void:
 		var h: float = b["h"]
 		var ruin: bool = b["k"] == 1
 		var hv := (bi * 2654435761) % 1000003
+		var style := _pick_style(hv, h)
 		var wall: Color
+		var trim := Color.WHITE
 		if ruin:
 			wall = _shade(STONE, 0.92 + (hv % 9) * 0.02)
-		elif hv % 100 < 38:
-			wall = BRICK[hv % BRICK.size()]
 		else:
-			wall = WALLS[hv % WALLS.size()]
+			match style:
+				Style.BRICK: wall = BRICK[hv % BRICK.size()]
+				Style.KHEDIVIAL: wall = KHEDIVIAL[hv % KHEDIVIAL.size()]
+				Style.ISLAMIC: wall = _shade(WHITEWASH, 0.94 + (hv % 5) * 0.015)
+				Style.ABLAQ: wall = ABLAQ_PALE
+				Style.NUBIAN:
+					wall = NUBIAN[hv % NUBIAN.size()]
+					trim = NUBIAN_TRIM[(hv / 5) % NUBIAN_TRIM.size()]
+					if trim.is_equal_approx(wall):
+						trim = NUBIAN_TRIM[((hv / 5) + 1) % NUBIAN_TRIM.size()]
+				Style.MODERN: wall = GLASS[hv % GLASS.size()]
+				_: wall = WALLS[hv % WALLS.size()]
 		var t_key := Vector2i(floori(centre.x / CHUNK), floori(centre.y / CHUNK))
 		if t_key != tile:
 			_flush_tile()
 			tile = t_key
-		# Walls, with one window bay per 4 m of frontage and 3.2 m of height.
+		var shops := not ruin and h >= 7.0 and (style == Style.KHEDIVIAL or ((style == Style.PLAIN or style == Style.BRICK) and hv % 3 == 0))
+		# Walls (window bays of 4 m x 3.2 m from the facade texture), banded by style.
 		var s := 0.0
-		var uy := h / 3.2
+		var walls := []          # [a, b, n, s, l, street-facing] for the details below
 		for i in n_pts:
 			var a2: Vector2 = poly[i]
 			var b2: Vector2 = poly[(i + 1) % n_pts]
@@ -496,85 +838,244 @@ func _build_buildings() -> void:
 				continue
 			var n2 := Vector2(d.y, -d.x) / l if ccw else Vector2(-d.y, d.x) / l
 			var n := Vector3(n2.x, 0, n2.y)
-			var col := _shade(wall, _wall_shade(n2))
+			var k := _wall_shade(n2)
+			var col := _shade(wall, k)
 			var a := Vector3(a2.x, 0, a2.y)
 			var bb := Vector3(b2.x, 0, b2.y)
-			var up := Vector3(0, h, 0)
-			var u0 := Vector2(s / 4.0, uy) if not ruin else plain
-			var u1 := Vector2((s + l) / 4.0, uy) if not ruin else plain
-			var u2 := Vector2((s + l) / 4.0, 0) if not ruin else plain
-			var u3 := Vector2(s / 4.0, 0) if not ruin else plain
-			_ctri(n, a, bb, bb + up, col, u0, u1, u2, true)
-			_ctri(n, a, bb + up, a + up, col, u0, u2, u3, true)
+			var street := l > 4.0 and not is_occupied((a2 + b2) * 0.5 + n2 * 4.0)
+			walls.append([a, bb, n, s, l, street])
+			var win := not ruin
+			if ruin:
+				_wall_band(a, bb, n, 0.0, h, col, s, l, h, false)
+			elif style == Style.ABLAQ and h <= 20.0:
+				# Alternate courses of red and pale stone.
+				var z := 0.0
+				var j := 0
+				while z < h - 0.01:
+					var z1 := minf(z + 0.7, h)
+					_wall_band(a, bb, n, z, z1, _shade(ABLAQ_RED if j % 2 == 1 else ABLAQ_PALE, k), s, l, h, win)
+					z = z1
+					j += 1
+			elif style == Style.BRICK and h <= 26.0 and street:
+				# Brick infill between the concrete floor slabs.
+				var z := 0.0
+				while z < h - 0.01:
+					var slab := minf(z + 0.3, h)
+					_wall_band(a, bb, n, z, slab, _shade(CONCRETE, k), s, l, h, win)
+					var top := minf(z + FLOOR, h)
+					if top > slab:
+						_wall_band(a, bb, n, slab, top, col, s, l, h, win)
+					z = top
+			elif style == Style.NUBIAN:
+				_wall_band(a, bb, n, 0.0, h - 0.55, col, s, l, h, win)
+				_wall_band(a, bb, n, h - 0.55, h, _shade(trim, k), s, l, h, false)
+			elif shops and street:
+				_wall_band(a, bb, n, 0.0, 3.0, _shade(SHOP, k), s, l, h, win)
+				_wall_band(a, bb, n, 3.0, h, col, s, l, h, win)
+			else:
+				_wall_band(a, bb, n, 0.0, h, col, s, l, h, win)
 			s += l
 		# Flat roof.
 		var idx := Geometry2D.triangulate_polygon(poly)
-		var roof := _shade(wall, ROOF_SHADE)
+		var roof := _shade(wall if style != Style.MODERN else CONCRETE, ROOF_SHADE)
 		for t in range(0, idx.size(), 3):
 			var p0: Vector2 = poly[idx[t]]
 			var p1: Vector2 = poly[idx[t + 1]]
 			var p2: Vector2 = poly[idx[t + 2]]
-			_ctri(Vector3.UP, Vector3(p0.x, h, p0.y), Vector3(p1.x, h, p1.y), Vector3(p2.x, h, p2.y), roof, plain, plain, plain, true)
-		if ruin or h < 6.0:
+			_ctri(Vector3.UP, Vector3(p0.x, h, p0.y), Vector3(p1.x, h, p1.y), Vector3(p2.x, h, p2.y), roof, PLAIN_UV, PLAIN_UV, PLAIN_UV, true)
+		if ruin:
 			continue
-		# Rooftop clutter: water tanks and stair huts; now and then a mosque's dome and minaret.
+		var inside := Geometry2D.is_point_in_polygon(centre, poly)
 		var area := absf(area2) * 0.5
-		if area > 220.0 and hv % 1000 < 14 and Geometry2D.is_point_in_polygon(centre, poly):
-			_rooftop_mosque(poly, centre, h)
-		elif hv % 10 < 5 and Geometry2D.is_point_in_polygon(centre, poly):
-			var off := Vector3((hv % 7 - 3) * 0.4, 0, (hv % 5 - 2) * 0.4)
-			_cbox(Vector3(centre.x, h + 1.0, centre.y) + off, Vector3(2.6, 2.0, 2.6), Color(0.56, 0.56, 0.6))
-			if hv % 3 == 0:
-				_cbox(Vector3(centre.x - 3.0, h + 0.4, centre.y + 2.0), Vector3(1.4, 0.8, 1.4), Color(0.2, 0.22, 0.25))
+		# A neighbourhood mosque now and then (domes and minarets are seen from afar: not detail).
+		if h >= 6.0 and area > 220.0 and hv % 1000 < 24 and inside:
+			_rooftop_mosque(poly, centre, h, hv)
+			continue
+		_style_details(style, hv, h, walls, poly, centre, inside, area, shops, wall, trim)
 	_flush_tile()
 	_buildings.clear()
 
 
-## A neighbourhood mosque on the roof line: a green dome over the middle and a stepped minaret
-## (square shaft, octagon-ish balcony, slim top, cone cap) rising from a corner of the building.
-func _rooftop_mosque(poly: PackedVector2Array, centre: Vector2, h: float) -> void:
-	var plain := Vector2(0.03, 0.03)
+## The small stuff that makes each style read: drawn into the detail mesh (close range only).
+func _style_details(style: int, hv: int, h: float, walls: Array, poly: PackedVector2Array, centre: Vector2,
+		inside: bool, area: float, shops: bool, wall: Color, trim: Color) -> void:
+	_detail = true
+	var floors := int(h / FLOOR)
+	var on_street := walls.any(func(w): return w[5])
+	# Longest street-facing wall first: that's the front.
+	var front := walls.duplicate()
+	front.sort_custom(func(x, y): return (float(x[4]) + (100.0 if x[5] else 0.0)) > (float(y[4]) + (100.0 if y[5] else 0.0)))
+	match style:
+		Style.BRICK:
+			# Rebar left sprouting from the columns for the storey that's never built, and a
+			# half-built column or two.
+			if hv % 3 != 0:
+				for k in mini(poly.size(), 2 + hv % 3):
+					var p := poly[k].lerp(centre, 0.04)
+					_spike(Vector3(p.x - 0.08, h, p.y), 1.3, 0.035, REBAR)
+					_spike(Vector3(p.x + 0.08, h, p.y + 0.05), 1.1, 0.035, REBAR)
+					if (hv + k) % 4 == 0:
+						_obox(Vector3(p.x, h + 0.6, p.y), Vector3.RIGHT, Vector3.BACK, Vector3(0.4, 1.2, 0.4), CONCRETE)
+			if inside and hv % 3 == 0:
+				_cbox(Vector3(centre.x, h + 1.0, centre.y), Vector3(2.6, 2.0, 2.6), Color(0.56, 0.56, 0.6))
+			_dishes(hv, h, poly, centre, 1 + hv % 3)
+		Style.PLAIN:
+			if on_street and floors >= 2:
+				_balconies(front[0], floors, hv, wall, 2, 6)
+			_dishes(hv, h, poly, centre, 2 + hv % 4)
+			if inside and hv % 2 == 0:
+				_cbox(Vector3(centre.x, h + 1.0, centre.y), Vector3(2.6, 2.0, 2.6), Color(0.56, 0.56, 0.6))
+		Style.KHEDIVIAL:
+			# Heavy cornice all round and a string course over the shopfronts.
+			for w in walls:
+				_along_wall(w, h - 0.25, 0.5, 0.55, _shade(wall, 1.08))
+				if w[5]:
+					_along_wall(w, FLOOR + 0.15, 0.3, 0.3, _shade(wall, 1.05))
+			if on_street and floors >= 2:
+				_balconies(front[0], floors, hv, wall, 1, 8, true)
+			_dishes(hv, h, poly, centre, 1 + hv % 2)
+		Style.ISLAMIC:
+			_crenellate(walls, h, _shade(wall, 1.02))
+			var oriels := 0
+			for fi in mini(front.size(), 2):
+				var w: Array = front[fi]
+				if not w[5] or float(w[4]) < 4.5 or floors < 2:
+					continue
+				# Mashrabiya: projecting wooden lattice oriels on the upper floors.
+				var bays := int(float(w[4]) / 4.0)
+				for f in range(1, mini(floors, 4)):
+					for bay in range(bays):
+						if (bay + f + hv) % 2 == 1 or oriels >= 6:
+							continue
+						oriels += 1
+						var t := (bay + 0.5) * 4.0 / float(w[4])
+						var at: Vector3 = (w[0] as Vector3).lerp(w[1], t)
+						var u: Vector3 = ((w[1] as Vector3) - (w[0] as Vector3)).normalized()
+						var n: Vector3 = w[2]
+						_obox(at + n * 0.35 + Vector3(0, f * FLOOR + 1.3, 0), u, n, Vector3(1.8, 1.9, 0.7), WOOD, false, Faces.FRONT if (bay + f) % 3 else Faces.FULL)
+						_obox(at + n * 0.35 + Vector3(0, f * FLOOR + 0.3, 0), u, n, Vector3(2.0, 0.15, 0.8), _shade(WOOD, 0.8), false, Faces.FRONT)
+		Style.ABLAQ:
+			_crenellate(walls, h, ABLAQ_PALE)
+		Style.NUBIAN:
+			# Little mud-brick domes and vaults on the roof.
+			if inside and area > 30.0:
+				var nd := 1 + hv % 3
+				for k in nd:
+					var off := Vector2(((hv / (k + 3)) % 5 - 2) * 1.6, ((hv / (k + 7)) % 5 - 2) * 1.6)
+					var p := centre + off
+					if Geometry2D.is_point_in_polygon(p, poly):
+						_dome(Vector3(p.x, h, p.y), 1.3 + (hv % 4) * 0.25, _shade(wall, 1.05), 6, 2)
+			# Painted door frame on the front.
+			if not front.is_empty():
+				var w: Array = front[0]
+				var u: Vector3 = ((w[1] as Vector3) - (w[0] as Vector3)).normalized()
+				var at: Vector3 = (w[0] as Vector3).lerp(w[1], 0.5) + (w[2] as Vector3) * 0.06
+				_obox(at + Vector3(0, 1.1, 0), u, w[2], Vector3(1.6, 2.2, 0.1), trim)
+				_obox(at + Vector3(0, 1.0, 0.0) + (w[2] as Vector3) * 0.04, u, w[2], Vector3(1.0, 2.0, 0.1), WOOD)
+		Style.MODERN:
+			if inside:
+				_cbox(Vector3(centre.x, h + 1.8, centre.y), Vector3(minf(sqrt(area) * 0.5, 14.0), 3.6, minf(sqrt(area) * 0.5, 14.0)), CONCRETE)
+			for w in walls:
+				_along_wall(w, h + 0.4, 0.8, 0.15, _shade(CONCRETE, 1.1))
+	if shops:
+		# Awnings over the shopfronts on the street.
+		var made := 0
+		for w in front:
+			if not w[5] or made >= 3:
+				break
+			var u: Vector3 = ((w[1] as Vector3) - (w[0] as Vector3)).normalized()
+			var n: Vector3 = w[2]
+			var len := minf(float(w[4]) - 1.0, 7.0)
+			var at: Vector3 = (w[0] as Vector3).lerp(w[1], 0.5)
+			_obox(at + n * 0.7 + Vector3(0, 2.9, 0), u, n, Vector3(len, 0.12, 1.4), AWNINGS[(hv + made) % AWNINGS.size()], false, Faces.FRONT)
+			made += 1
+	_detail = false
+
+
+## A strip running the length of wall `w` at height y (centre), out from it by half its depth.
+func _along_wall(w: Array, y: float, height: float, depth: float, col: Color) -> void:
+	var u: Vector3 = ((w[1] as Vector3) - (w[0] as Vector3)).normalized()
+	var n: Vector3 = w[2]
+	var at: Vector3 = ((w[0] as Vector3) + (w[1] as Vector3)) * 0.5 + n * depth * 0.5
+	_obox(Vector3(at.x, y, at.z), u, n, Vector3(float(w[4]) + depth, height, depth), col, false, Faces.FRONT)
+
+
+## Balconies on the front, floor after floor: a slab and a railing, every `every` bays.
+func _balconies(w: Array, floors: int, hv: int, wall: Color, every: int, cap: int, iron := false) -> void:
+	var u: Vector3 = ((w[1] as Vector3) - (w[0] as Vector3)).normalized()
+	var n: Vector3 = w[2]
+	var bays := int(float(w[4]) / 4.0)
+	var made := 0
+	for f in range(1, floors):
+		for bay in range(bays):
+			if (bay + hv) % every != 0 or made >= cap:
+				continue
+			var t := (bay + 0.5) * 4.0 / float(w[4])
+			var at: Vector3 = (w[0] as Vector3).lerp(w[1], t) + Vector3(0, f * FLOOR, 0)
+			_obox(at + n * 0.55, u, n, Vector3(2.8, 0.16, 1.1), _shade(wall, 0.95), false, Faces.FRONT)
+			var rail := IRON if iron else _shade(wall, 0.88)
+			_obox(at + n * 1.08 + Vector3(0, 0.5, 0), u, n, Vector3(2.8, 0.85, 0.05), rail, false, Faces.FRONT)
+			made += 1
+
+
+## Crenellations (merlons) along the parapet of every wall.
+func _crenellate(walls: Array, h: float, col: Color) -> void:
+	var total := 0.0
+	for w in walls:
+		total += float(w[4])
+	if total > 80.0:
+		return
+	for w in walls:
+		if not w[5]:
+			continue
+		var l := float(w[4])
+		var u: Vector3 = ((w[1] as Vector3) - (w[0] as Vector3)).normalized()
+		var n: Vector3 = w[2]
+		var count := int(l / 1.6)
+		for k in count:
+			var at: Vector3 = (w[0] as Vector3) + u * ((k + 0.5) * l / count) - n * 0.2
+			_obox(Vector3(at.x, h + 0.35, at.z), u, n, Vector3(0.6, 0.7, 0.35), col, false, Faces.FRONT)
+
+
+## Satellite dishes: everybody's got one.
+func _dishes(hv: int, h: float, poly: PackedVector2Array, centre: Vector2, count: int) -> void:
+	for k in count:
+		var p := poly[(hv + k * 3) % poly.size()].lerp(centre, 0.2 + 0.1 * (k % 3))
+		if not Geometry2D.is_point_in_polygon(p, poly):
+			continue
+		_spike(Vector3(p.x, h, p.y), 0.8, 0.04, IRON)
+		var face := Vector3(-0.6, 0, 0.8)
+		_panel(Vector3(p.x, h + 1.05, p.y), Vector3(face.z, 0, -face.x), face, 0.9, 0.8, Color(0.86, 0.86, 0.84))
+
+
+## A neighbourhood mosque on the roof line: a dome over the middle and a minaret rising from a
+## corner of the building, either Mamluk (stepped square and octagonal stages, a bulb on top) or
+## Ottoman (one slim round shaft and a tall pencil cone).
+func _rooftop_mosque(poly: PackedVector2Array, centre: Vector2, h: float, hv: int) -> void:
 	var stone := Color(0.9, 0.84, 0.72)
-	# Dome: a drum and a low-poly hemisphere.
+	var dome_col: Color = DOMES[hv % DOMES.size()]
+	var accent := Color(0.75, 0.68, 0.55)
 	_cbox(Vector3(centre.x, h + 1.0, centre.y), Vector3(9.0, 2.0, 9.0), stone)
-	var segs := 8
-	var rings := 3
-	var rad := 4.6
-	var base := h + 2.0
-	for ri in rings:
-		var a0 := PI * 0.5 * ri / rings
-		var a1 := PI * 0.5 * (ri + 1) / rings
-		for si in segs:
-			var t0 := TAU * si / segs
-			var t1 := TAU * (si + 1) / segs
-			var p00 := Vector3(centre.x + cos(t0) * cos(a0) * rad, base + sin(a0) * rad, centre.y + sin(t0) * cos(a0) * rad)
-			var p10 := Vector3(centre.x + cos(t1) * cos(a0) * rad, base + sin(a0) * rad, centre.y + sin(t1) * cos(a0) * rad)
-			var p01 := Vector3(centre.x + cos(t0) * cos(a1) * rad, base + sin(a1) * rad, centre.y + sin(t0) * cos(a1) * rad)
-			var p11 := Vector3(centre.x + cos(t1) * cos(a1) * rad, base + sin(a1) * rad, centre.y + sin(t1) * cos(a1) * rad)
-			var mid := (p00 + p11) * 0.5
-			var n := (mid - Vector3(centre.x, base, centre.y)).normalized()
-			var col := _shade(MOSQUE_GREEN, 0.8 + 0.2 * n.y)
-			_ctri(n, p00, p10, p11, col, plain, plain, plain, false)
-			if ri < rings - 1:
-				_ctri(n, p00, p11, p01, col, plain, plain, plain, false)
-	# Minaret over the corner nearest the street-ward first vertex, pulled in so it sits on the roof.
+	_dome(Vector3(centre.x, h + 2.0, centre.y), 4.6, dome_col)
 	var m2 := poly[0].lerp(centre, 0.25)
 	var m := Vector3(m2.x, h, m2.y)
-	_cbox(m + Vector3(0, 9.0, 0), Vector3(2.6, 18.0, 2.6), stone, true)
-	_cbox(m + Vector3(0, 14.0, 0), Vector3(3.8, 0.6, 3.8), Color(0.75, 0.68, 0.55))
-	_cbox(m + Vector3(0, 21.0, 0), Vector3(1.8, 6.0, 1.8), stone)
-	_cbox(m + Vector3(0, 24.3, 0), Vector3(2.6, 0.5, 2.6), Color(0.75, 0.68, 0.55))
-	var top := m + Vector3(0, 28.5, 0)
-	var r := 1.1
-	var cb := [m + Vector3(-r, 24.6, -r), m + Vector3(r, 24.6, -r), m + Vector3(r, 24.6, r), m + Vector3(-r, 24.6, r)]
-	for k in 4:
-		var a: Vector3 = cb[k]
-		var b: Vector3 = cb[(k + 1) % 4]
-		var n := (b - a).cross(top - a).normalized()
-		if n.dot(a + b - (m + Vector3(0, 24.6, 0)) * 2.0) < 0.0:
-			n = -n
-		_ctri(n, a, b, top, MOSQUE_GREEN, plain, plain, plain, false)
-
+	if hv % 2 == 0:
+		# Mamluk.
+		_cbox(m + Vector3(0, 9.0, 0), Vector3(2.6, 18.0, 2.6), stone, true)
+		_cbox(m + Vector3(0, 18.3, 0), Vector3(3.8, 0.6, 3.8), accent)
+		_prism(m + Vector3(0, 18.6, 0), 1.2, 5.5, 8, stone)
+		_prism(m + Vector3(0, 24.1, 0), 1.7, 0.5, 8, accent)
+		_prism(m + Vector3(0, 24.6, 0), 0.8, 2.6, 8, stone)
+		_dome(m + Vector3(0, 27.2, 0), 1.0, dome_col, 6, 2)
+	else:
+		# Ottoman pencil minaret.
+		_prism(m, 1.3, 6.0, 8, stone)
+		_prism(m + Vector3(0, 6.0, 0), 1.0, 18.0, 10, stone)
+		_prism(m + Vector3(0, 19.0, 0), 1.6, 0.5, 10, accent)
+		_prism(m + Vector3(0, 24.0, 0), 0.9, 4.0, 10, stone)
+		_prism(m + Vector3(0, 28.0, 0), 1.0, 7.0, 10, dome_col, true)
+	# The minaret's shaft is solid, so cars bump into it in the rare case it reaches the street.
+	_cbox(m + Vector3(0, 3.0, 0), Vector3(1.8, 6.0, 1.8), stone, true)
 
 
 ## Faces carry window-bay UVs on the walls (one bay per 4 m x 3.2 m floor); roofs sample plain wall.

@@ -28,12 +28,29 @@ static func ground_material(tint: Color, tex: Texture2D = null, vertex_color := 
 ## alpha discarded. Built once from the PS2 shader's own code so the two never drift apart.
 static var _foliage_shader: Shader
 
+# Leaves in the wind (prepended to the vertex stage), worked out in world space so each tree's
+# position, turn and size don't matter. The further a vertex is from the tree's own axis, the more
+# it moves: leaf stems stay on the trunk, tips swing. A slow sway, each tree on its own phase,
+# plus a quick flutter that runs along the fronds.
+const WIND := """
+	vec3 w_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec3 w_root = MODEL_MATRIX[3].xyz;
+	float tip = clamp(length(w_pos.xz - w_root.xz) / 4.0, 0.0, 1.0);
+	float phase = w_root.x * 0.13 + w_root.z * 0.17;
+	float sway = sin(TIME * 1.1 + phase) * 0.6 + sin(TIME * 2.3 + phase * 1.7) * 0.4;
+	float flutter = sin(TIME * 7.0 + w_pos.x * 0.8 + w_pos.z * 0.6 + phase);
+	vec3 w_off = vec3(0.85, 0.0, 0.5) * (sway * 0.22 * tip) + vec3(0.0, flutter * 0.07 * tip * tip, 0.0);
+	float w_s2 = dot(MODEL_MATRIX[0].xyz, MODEL_MATRIX[0].xyz);
+	VERTEX += (transpose(mat3(MODEL_MATRIX)) * w_off) / w_s2;
+"""
+
 static func foliage_material(tex: Texture2D) -> ShaderMaterial:
 	if _foliage_shader == null:
 		var code := SHADER.code
-		assert(code.contains("cull_back") and code.contains("ALBEDO = c.rgb;"))
+		assert(code.contains("cull_back") and code.contains("ALBEDO = c.rgb;") and code.contains("void vertex() {\n"))
 		code = code.replace("cull_back", "cull_disabled")
 		code = code.replace("ALBEDO = c.rgb;", "ALBEDO = c.rgb;\n\tALPHA = c.a;\n\tALPHA_SCISSOR_THRESHOLD = 0.5;")
+		code = code.replace("void vertex() {\n", "void vertex() {\n" + WIND)
 		_foliage_shader = Shader.new()
 		_foliage_shader.code = code
 	var m := material(Color.WHITE, tex, false, 1.0, 0.0)

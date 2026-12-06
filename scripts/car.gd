@@ -50,6 +50,15 @@ const ANGLE_HOLD_DAMP := 1100.0
 const HANDBRAKE_KICK := 3000.0   # yaw torque when you pull the handbrake while steering
 const DRIFT_PUSH := 3200.0       # N along the travel direction so slides don't bleed speed
 
+# Responsiveness (snaking through traffic): how fast the front wheels follow the stick, and a
+# yaw assist that turns the car at the rate the steering asks for while the tyres grip, rather
+# than waiting for the body to roll and the tyres to build up slip.
+const STEER_RATE := 6.5          # rad/s turning in
+const STEER_RATE_RETURN := 9.0   # rad/s back to centre / flicking to the other side
+const WHEELBASE := 2.66
+const YAW_ASSIST := 16000.0      # N*m per rad/s of yaw-rate error
+const YAW_ASSIST_MAX := 9000.0
+
 const WHEEL_OFFSETS := [
 	Vector3(-0.86, 0.0, -1.38), Vector3(0.86, 0.0, -1.38),   # front L/R
 	Vector3(-0.86, 0.0, 1.28), Vector3(0.86, 0.0, 1.28),     # rear L/R
@@ -99,7 +108,6 @@ var _mirror_cam: Camera3D
 var _wheel_spin: Node3D
 var _column: Node3D              # steering column pivot: the model's wheel spins in it
 var _stack: Node3D               # aftermarket stereo and switches hung under the dash
-var _beads: Node3D
 var _hands: Node3D
 # Honk animation: the right hand leaves the rim to press the horn pad, which sinks and lights up.
 var _right_hand: Node3D
@@ -108,8 +116,8 @@ var _horn_icon_mat: ShaderMaterial
 var _honk := 0.0                 # 0 = hand on the rim, 1 = pressing the pad
 # Idle fidgets: now and then (one at a time, with long gaps of just driving in between) the
 # right hand leaves the wheel to do ONE small thing: shift gear, press a dash button, adjust
-# the mirror or flick the prayer beads. Never the same one twice in a row.
-const FIDGETS := ["gear", "buttons", "mirror", "beads"]
+# the mirror. Never the same one twice in a row.
+const FIDGETS := ["gear", "buttons", "mirror"]
 const FIDGET_REACH := 0.35       # s to move the hand from the wheel to the target (and back)
 var _gear_stick: Node3D
 var _gear_knob: MeshInstance3D
@@ -150,8 +158,6 @@ var _radio_vol := 0.7
 var _radio_vol_disp := 0.7       # animated bar width, eases toward _radio_vol
 const FIDGET_GAP := Vector2(12.0, 30.0)    # s of normal driving between fidgets
 var _model_glass: Array = []    # the model's own windows: dark from outside, hidden from inside
-var _bead_swing := 0.0
-var _lat_vel_prev := 0.0
 var _look_yaw := 0.0
 var _look_pitch := 0.0
 var _reset_to = null
@@ -163,8 +169,10 @@ var _wheels_root: Node3D
 var _model_body: Node3D
 var _model_wheel: MeshInstance3D  # the model's steering wheel, in the column
 var _build_parent: Node3D        # where _ipart / _icyl put new cockpit pieces
-var _collision: CollisionShape3D
+var _collision: CollisionShape3D      # lower body, bumper to bumper
 var _box: BoxShape3D
+var _cabin_collision: CollisionShape3D
+var _cabin_box: BoxShape3D
 
 
 func _ready() -> void:
@@ -172,6 +180,7 @@ func _ready() -> void:
 	center_of_mass_mode = RigidBody3D.CENTER_OF_MASS_MODE_CUSTOM
 	center_of_mass = Vector3(0, COM_HEIGHT, 0.05)
 	can_sleep = false
+	collision_layer = 1 | 32         # layer 1 as before, plus layer 6: what the traffic scans for
 	collision_mask = 1 | 16          # ground and buildings, plus city traffic (layer 5)
 	angular_damp = 1.2
 	continuous_cd = true
@@ -179,6 +188,10 @@ func _ready() -> void:
 	_box = BoxShape3D.new()
 	_collision.shape = _box
 	add_child(_collision)
+	_cabin_collision = CollisionShape3D.new()
+	_cabin_box = BoxShape3D.new()
+	_cabin_collision.shape = _cabin_box
+	add_child(_cabin_collision)
 	_wheels_root = Node3D.new()
 	add_child(_wheels_root)
 	_build_visuals()
@@ -233,11 +246,22 @@ func set_model(index: int) -> void:
 	# Plow: covers the car's footprint from just above the ground up to the main collision box.
 	_plow_shape.size = Vector3(size.x * 0.95, 0.62, size.z * 0.98)
 	_plow.position = Vector3(0, CarModels.GROUND_Y + 0.12 + 0.31, 0)
-	# Collision: from 0.68 m above the ground up to the roof.
-	var top := CarModels.GROUND_Y + size.y
-	var bottom := CarModels.GROUND_Y + 0.68
-	_box.size = Vector3(size.x * 0.95, maxf(top - bottom, 0.4), size.z * 0.95)
-	_collision.position.y = (top + bottom) * 0.5
+	# Collision, shaped like the car: the lower body bumper to bumper (from 0.4 m off the ground,
+	# so bumpers meet bumpers) and the cabin on top, between the windshield and the rear window.
+	var g := CarModels.GROUND_Y
+	var belt := g + 0.95
+	_box.size = Vector3(size.x * 0.92, belt - (g + 0.4), size.z * 0.97)
+	_collision.position = Vector3(0, (belt + g + 0.4) * 0.5, 0)
+	var front_z := -0.6
+	var rear_z := 1.0
+	for pane in built["panes"]:
+		if pane["name"] == "front":
+			front_z = (pane["center"] as Vector3).z
+		elif pane["name"] == "rear":
+			rear_z = (pane["center"] as Vector3).z
+	var roof := g + size.y - 0.02
+	_cabin_box.size = Vector3(size.x * 0.75, maxf(roof - belt, 0.2), absf(rear_z - front_z) + 0.3)
+	_cabin_collision.position = Vector3(0, (roof + belt) * 0.5, (front_z + rear_z) * 0.5)
 	_fit_cockpit(built)
 	set_cockpit_view(_cockpit.visible)
 
@@ -285,11 +309,14 @@ func _physics_process(delta: float) -> void:
 	is_drifting = fwd_speed > 5.0 and absf(body_slip) > DRIFT_SLIP_ANGLE
 
 	# Steering: less lock at speed, full lock + auto countersteer while sliding.
-	var max_steer := lerpf(0.62, 0.22, clampf(fwd_speed / 40.0, 0.0, 1.0))
+	var max_steer := lerpf(0.62, 0.3, clampf(fwd_speed / 40.0, 0.0, 1.0))
 	var target := steer_in * max_steer
 	if is_drifting:
 		target = clampf(steer_in * 0.62 + body_slip * COUNTERSTEER_ASSIST, -0.8, 0.8)
-	_steer = move_toward(_steer, target, delta * 3.5)
+	# Quick to turn in, quicker still to come back to centre / across to the other side, so you
+	# can flick it left-right through traffic.
+	var steer_rate := STEER_RATE_RETURN if target * _steer < 0.0 or absf(target) < absf(_steer) else STEER_RATE
+	_steer = move_toward(_steer, target, delta * steer_rate)
 
 	# Rear grip: drops fast, recovers gently.
 	var grip_target := 1.0
@@ -376,6 +403,10 @@ func _physics_process(delta: float) -> void:
 		if not is_front and handbrake:
 			_wheel_spin_speed[i] = 0.0
 
+	if grounded >= 3 and not is_drifting and not handbrake and fwd_speed > 3.0 and input_enabled:
+		var want_rate := fwd_speed * tan(_steer) / WHEELBASE
+		var yaw_now := angular_velocity.dot(up)
+		apply_torque(up * clampf((want_rate - yaw_now) * YAW_ASSIST, -YAW_ASSIST_MAX, YAW_ASSIST_MAX))
 	if grounded < 2:
 		is_drifting = false
 	elif handbrake and input_enabled and not is_drifting and fwd_speed > 6.0:
@@ -487,7 +518,7 @@ func _build_visuals() -> void:
 
 # --- Cockpit ------------------------------------------------------------------
 # Left-hand drive. The cabin itself is the model's interior (CarModels.build_player); this adds
-# the driver's hands, the horn pad, the rear-view mirror with its prayer beads, the gear stick,
+# the driver's hands, the horn pad, the rear-view mirror, the gear stick,
 # an aftermarket stereo under the dash and the dusty glass, all fitted per model in _fit_cockpit.
 # Pieces are built in the old cockpit layout and moved into place.
 
@@ -513,18 +544,8 @@ func _build_cockpit() -> void:
 	_build_radio()
 	_build_parent = _cockpit
 
-	# Rear-view mirror + prayer beads hanging from it
+	# Rear-view mirror
 	_build_mirror(trim)
-	_beads = Node3D.new()
-	_cockpit.add_child(_beads)
-	for k in 7:
-		var bead := MeshInstance3D.new()
-		var bm := BoxMesh.new()
-		bm.size = Vector3.ONE * 0.016
-		bead.mesh = bm
-		bead.position = Vector3(0, -0.02 - k * 0.02, 0)
-		bead.material_override = PS2.material(Color(0.1, 0.45, 0.35) if k < 6 else Color(0.85, 0.7, 0.3))
-		_beads.add_child(bead)
 
 	# Gear stick on a pivot at its base so the driver can knock it through the gears.
 	_gear_stick = Node3D.new()
@@ -605,7 +626,7 @@ func _build_cockpit() -> void:
 
 
 ## Fit the driver's pieces to this model's cabin: eye, steering wheel and column, mirror and
-## beads, the stereo under the dash, gear stick on the tunnel, and the glass dust panes.
+## the stereo under the dash, gear stick on the tunnel, and the glass dust panes.
 func _fit_cockpit(built: Dictionary) -> void:
 	var a: Dictionary = built["anchors"]
 	_eye = a["eye"]
@@ -621,7 +642,6 @@ func _fit_cockpit(built: Dictionary) -> void:
 	# Mirror under the top of the windshield, angled to bounce the driver's view out the back.
 	_mirror_pos = a["mirror"]
 	_aim_mirror()
-	_beads.position = _mirror_pos + Vector3(0, -0.04, 0.005)
 	# Stereo: hang the block's top-front edge from the dash's lower edge, just right of centre.
 	var face: Vector3 = a["dash_face"]
 	_stack.position = Vector3(face.x + 0.02, face.y - 0.01, face.z + 0.02) - STACK_TOP_FRONT
@@ -690,7 +710,7 @@ func _animate_fidget(delta: float) -> void:
 			_fidget = choices[randi() % choices.size()]
 			_fidget_last = _fidget
 			_fidget_t = 0.0
-			_fidget_len = {"gear": 1.6, "buttons": 1.4, "mirror": 1.8, "beads": 1.3}[_fidget]
+			_fidget_len = {"gear": 1.6, "buttons": 1.4, "mirror": 1.8}[_fidget]
 			_fidget_btn = randi() % 3
 			_fidget_snap = true
 		elif _fidget_wait <= 0.0:
@@ -734,10 +754,6 @@ func _animate_fidget(delta: float) -> void:
 			var wiggle := sin(k * PI) * 0.06 * reach
 			_mirror.basis = _mirror_base.rotated(Vector3.UP, wiggle).rotated(Vector3.RIGHT, wiggle * 0.4)
 			target = _mirror_pos + Vector3(0.1, -0.02, 0.06)
-		"beads":
-			target = _beads.position + Vector3(0.04, -0.08, 0.06)
-			if hold > 0.0 and hold < delta * 1.5:
-				_bead_swing = 0.7                         # flick!
 		"radio":
 			# Jab a seek button, or push / twist the knob. Repeat presses restart the hold.
 			var k := clampf(hold / act_len, 0.0, 1.0)
@@ -957,12 +973,6 @@ func _update_cockpit(delta: float) -> void:
 	_animate_honk(delta)
 	_animate_fidget(delta)
 	_update_radio(delta)
-	# Beads swing with sideways acceleration.
-	var lat := (global_transform.basis.transposed() * linear_velocity).x
-	var accel := (lat - _lat_vel_prev) / maxf(delta, 0.001)
-	_lat_vel_prev = lat
-	_bead_swing = lerpf(_bead_swing, clampf(accel * 0.04, -0.7, 0.7), 1.0 - exp(-5.0 * delta))
-	_beads.rotation.z = _bead_swing
 	# Look slightly into the slide, like a driver checking where they're going.
 	# Arrow keys look around the cabin.
 	_look_yaw = clampf(_look_yaw + Input.get_axis("cam_right", "cam_left") * 1.8 * delta, -1.9, 1.9)

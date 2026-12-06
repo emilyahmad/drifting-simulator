@@ -4,7 +4,7 @@
 ## 70-muscle-car-31c9bfbf27d14f96aaec46a0d4d99bd4) by Wardster, CC BY 4.0. Both sit in one file,
 ## side by side; each is pulled out with its own interior, separate wheels and glass.
 ##
-## TRAFFIC: the cars that drive around the city: the procedural white jeep plus the cars from
+## TRAFFIC: the cars that drive around the city, from
 ## "PS2 car pack" (https://skfb.ly/pHUTV) by the soppy prisma models .- , CC BY 4.0
 ## (http://creativecommons.org/licenses/by/4.0/). Changes: re-scaled, re-centred, re-shaded.
 ##
@@ -14,7 +14,6 @@ extends RefCounted
 const PS2 := preload("res://scripts/ps2.gd")
 const PACK_PATH := "res://assets/models/ps2_car_pack.glb"
 const MUSCLE_PATH := "res://muscle-car.glb"
-const SCALE := 0.14          # pack units -> metres
 const GROUND_Y := -0.83      # car-local height of the ground at rest suspension
 
 const CREDIT := "\"70 muscle car\" (sketchfab.com/3d-models/70-muscle-car-31c9bfbf27d14f96aaec46a0d4d99bd4) by Wardster; \"PS2 car pack\" (skfb.ly/pHUTV) by the soppy prisma models .-; \"Realistic Palm Tree 2 Free\" by Next Spring. All CC BY 4.0 (creativecommons.org/licenses/by/4.0). Models re-scaled and re-shaded."
@@ -25,22 +24,22 @@ const PLAYER := [
 	{"name": "WHITE 70 MUSCLE", "ar": "عضلية بيضاء ٧٠", "body": "body_002"},
 ]
 
-## Traffic bodies: "" = the procedural white jeep, otherwise a mesh name in the PS2 pack.
+## Traffic bodies: mesh names in the PS2 pack. The pack's cars come at mixed scales, so each is scaled (uniformly) to a real car's width "w" in
+## metres, in proportion with the player's muscle car (1.8 m body, 1.94 m across the mirrors).
 const TRAFFIC := [
-	{"name": "WHITE JEEP", "mesh": ""},
-	{"name": "RED WAGON", "mesh": "Object_2"},
-	{"name": "NAVY SEDAN", "mesh": "Object_3"},
-	{"name": "MAROON SEDAN", "mesh": "Object_4"},
-	{"name": "SILVER WAGON", "mesh": "Object_5"},
-	{"name": "GREEN HATCH", "mesh": "Object_6"},
-	{"name": "BLUE WAGON", "mesh": "Object_7"},
-	{"name": "BLUE VAN", "mesh": "Object_8"},
-	{"name": "CLASSIC SEDAN", "mesh": "Object_9"},
-	{"name": "POLICE CRUISER", "mesh": "Object_10"},
-	{"name": "YELLOW TAXI", "mesh": "Object_11"},
-	{"name": "RUST BUCKET", "mesh": "Object_12"},
-	{"name": "TEAL WRECK", "mesh": "Object_13"},
-	{"name": "PURPLE WRECK", "mesh": "Object_14"},
+	{"name": "RED WAGON", "mesh": "Object_2", "w": 1.85},
+	{"name": "NAVY SEDAN", "mesh": "Object_3", "w": 1.8},
+	{"name": "MAROON SEDAN", "mesh": "Object_4", "w": 1.8},
+	{"name": "SILVER WAGON", "mesh": "Object_5", "w": 1.85},
+	{"name": "GREEN HATCH", "mesh": "Object_6", "w": 1.72},
+	{"name": "BLUE WAGON", "mesh": "Object_7", "w": 1.85},
+	{"name": "BLUE VAN", "mesh": "Object_8", "w": 1.75},
+	{"name": "CLASSIC SEDAN", "mesh": "Object_9", "w": 1.8},
+	{"name": "POLICE CRUISER", "mesh": "Object_10", "w": 1.8},
+	{"name": "YELLOW TAXI", "mesh": "Object_11", "w": 1.8},
+	{"name": "RUST BUCKET", "mesh": "Object_12", "w": 1.75},
+	{"name": "TEAL WRECK", "mesh": "Object_13", "w": 1.65},
+	{"name": "PURPLE WRECK", "mesh": "Object_14", "w": 1.75},
 ]
 
 static var _meshes := {}
@@ -61,13 +60,12 @@ static func _load_pack() -> void:
 ## Returns {"node": Node3D, "size": Vector3 (w, h, l) in metres} for a traffic car, in car space
 ## (wheels on GROUND_Y, nose toward -Z).
 static func build_traffic(index: int) -> Dictionary:
-	if TRAFFIC[index]["mesh"] == "":
-		return {"node": build_jeep(), "size": Vector3(1.9, 2.25, 4.5)}
 	_load_pack()
 	var mesh: Mesh = _meshes[TRAFFIC[index]["mesh"]]
 	var aabb := mesh.get_aabb()
+	var k: float = float(TRAFFIC[index]["w"]) / aabb.size.x
 	# Pack is Z-up: raw (x, y, z) -> car space (x, z, -y).
-	var b := Basis(Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 1, 0)).scaled(Vector3.ONE * SCALE)
+	var b := Basis(Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 1, 0)).scaled(Vector3.ONE * k)
 	var c := aabb.get_center()
 	var bottom_centre := Vector3(c.x, c.y, aabb.position.z)
 	var mi := MeshInstance3D.new()
@@ -75,72 +73,8 @@ static func build_traffic(index: int) -> Dictionary:
 	mi.transform = Transform3D(b, Vector3(0, GROUND_Y, 0) - b * bottom_centre)
 	var src := mesh.surface_get_material(0) as BaseMaterial3D
 	mi.material_override = PS2.material(Color.WHITE, src.albedo_texture if src else null, false, 1.0, 0.7)
-	return {"node": mi, "size": Vector3(aabb.size.x, aabb.size.z, aabb.size.y) * SCALE}
+	return {"node": mi, "size": Vector3(aabb.size.x, aabb.size.z, aabb.size.y) * k}
 
-
-## Boxy white desert 4x4, after assets/design-references/white-jeep.png, wheels included.
-static func build_jeep() -> Node3D:
-	var root := Node3D.new()
-	var mats := {}
-	var part := func(size: Vector3, pos: Vector3, col: Color) -> void:
-		var mi := MeshInstance3D.new()
-		var bm := BoxMesh.new()
-		bm.size = size
-		mi.mesh = bm
-		mi.position = pos
-		if not mats.has(col):
-			mats[col] = PS2.material(col)
-		mi.material_override = mats[col]
-		root.add_child(mi)
-	var cyl := func(radius: float, length: float, pos: Vector3, col: Color, rot: Vector3, segments: int) -> void:
-		var mi := MeshInstance3D.new()
-		var cm := CylinderMesh.new()
-		cm.top_radius = radius
-		cm.bottom_radius = radius
-		cm.height = length
-		cm.radial_segments = segments
-		cm.rings = 1
-		mi.mesh = cm
-		mi.position = pos
-		mi.rotation = rot
-		if not mats.has(col):
-			mats[col] = PS2.material(col)
-		mi.material_override = mats[col]
-		root.add_child(mi)
-	var paint := Color(0.96, 0.96, 0.95)
-	var glass := Color(0.07, 0.09, 0.12)
-	var dark := Color(0.08, 0.08, 0.09)
-	var chrome := Color(0.72, 0.73, 0.75)
-	part.call(Vector3(1.9, 0.86, 4.4), Vector3(0, 0.3, -0.1), paint)            # main body
-	part.call(Vector3(1.84, 0.64, 3.05), Vector3(0, 1.05, 0.65), paint)         # cabin (wagon roof)
-	part.call(Vector3(1.76, 0.05, 2.9), Vector3(0, 1.39, 0.65), Color(0.85, 0.84, 0.8))
-	part.call(Vector3(1.62, 0.48, 0.06), Vector3(0, 1.05, -0.86), glass)        # windshield
-	part.call(Vector3(1.4, 0.4, 0.04), Vector3(0, 1.07, 2.19), glass)           # rear window
-	for z in [-0.35, 0.65, 1.65]:
-		part.call(Vector3(1.87, 0.42, 0.82), Vector3(0, 1.07, z), glass)        # side windows
-	part.call(Vector3(1.86, 0.06, 1.25), Vector3(0, 0.76, -1.55), Color(0.88, 0.87, 0.83))
-	part.call(Vector3(0.86, 0.36, 0.06), Vector3(0, 0.45, -2.21), dark)         # grille
-	for k in 7:
-		part.call(Vector3(0.04, 0.34, 0.04), Vector3(-0.36 + k * 0.12, 0.45, -2.24), chrome)
-	for s in [-1.0, 1.0]:
-		part.call(Vector3(0.34, 0.32, 0.05), Vector3(s * 0.64, 0.46, -2.22), chrome)
-		cyl.call(0.12, 0.04, Vector3(s * 0.64, 0.46, -2.25), Color(1.0, 0.96, 0.8), Vector3(PI * 0.5, 0, 0), 8)
-		part.call(Vector3(0.12, 0.12, 0.05), Vector3(s * 0.88, 0.62, -2.21), Color(1.0, 0.55, 0.1))
-		part.call(Vector3(0.1, 0.34, 0.05), Vector3(s * 0.86, 0.55, 2.21), Color(0.85, 0.08, 0.05))
-		part.call(Vector3(0.1, 0.12, 0.16), Vector3(s * 1.0, 0.98, -0.72), dark)
-		part.call(Vector3(0.12, 0.06, 1.7), Vector3(s * 0.98, -0.1, -0.05), dark)
-		for wz in [-1.38, 1.28]:
-			part.call(Vector3(0.1, 0.12, 1.05), Vector3(s * 0.97, 0.36, wz), Color(0.8, 0.79, 0.76))
-			cyl.call(0.42, 0.32, Vector3(s * 0.86, -0.41, wz), dark, Vector3(0, 0, PI * 0.5), 10)
-			cyl.call(0.24, 0.34, Vector3(s * 0.86, -0.41, wz), Color(0.9, 0.9, 0.88), Vector3(0, 0, PI * 0.5), 6)
-	part.call(Vector3(2.0, 0.2, 0.22), Vector3(0, 0.0, -2.28), chrome)          # bumpers
-	part.call(Vector3(2.0, 0.2, 0.2), Vector3(0, 0.0, 2.26), chrome)
-	cyl.call(0.4, 0.26, Vector3(0, 0.55, 2.34), dark, Vector3(PI * 0.5, 0, 0), 10)   # spare wheel
-	cyl.call(0.22, 0.28, Vector3(0, 0.55, 2.34), paint, Vector3(PI * 0.5, 0, 0), 6)
-	return root
-
-
-# --- Player muscle cars -------------------------------------------------------------------
 
 ## Builds a drivable muscle car. Returns:
 ##   body: Node3D, every exterior and interior part except the ones below (car space)

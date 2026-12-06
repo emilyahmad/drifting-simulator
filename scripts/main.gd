@@ -7,6 +7,7 @@ const EgyptBackdrop := preload("res://scripts/egypt_backdrop.gd")
 const Car := preload("res://scripts/car.gd")
 const CarModels := preload("res://scripts/car_models.gd")
 const CityTraffic := preload("res://scripts/city_traffic.gd")
+const StreetLife := preload("res://scripts/street_life.gd")
 const DriftFx := preload("res://scripts/drift_fx.gd")
 const SplashFx := preload("res://scripts/splash_fx.gd")
 const ChaseCam := preload("res://scripts/chase_camera.gd")
@@ -84,6 +85,11 @@ func _ready() -> void:
 	traffic.roads = terrain.get_roads()
 	traffic.player = car
 	add_child(traffic)
+	var life := StreetLife.new()
+	life.roads = terrain.get_roads()
+	life.blocked = terrain.is_occupied
+	life.player = car
+	add_child(life)
 	var backdrop := EgyptBackdrop.new()
 	backdrop.follow = car
 	add_child(backdrop)

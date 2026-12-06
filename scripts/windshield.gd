@@ -2,14 +2,16 @@
 ## driver's seat. Desert dust settles on all of them while you drive (faster when sliding),
 ## pond splashes leave water drops, and pressing the wipe key (X) cleans them: the front
 ## wipers and rear wiper sweep arcs through the dust while washer fluid rinses the rest, so
-## the whole windshield and rear window end up clean, and a rag swipes the side windows.
+## the whole windshield and rear window end up clean, and the side windows clear front to back
+## behind a soft, feathered edge.
 ## Lives under the car's cockpit node, in car-local coordinates. The car hands it the panes of
 ## its own windows (`panes`, set before adding it); raked glass is pitched to match.
 extends Node3D
 
 const WIPE_TIME := 0.75          # s for one out-and-back sweep of the wipers
 const SWEEPS := 2
-const RAG_TIME := 0.7            # s for the rag to cross a side window
+const SIDE_TIME := 0.9           # s for the clean edge to cross a side window
+const SIDE_FEATHER := 0.3        # width of the soft edge, as a share of the window
 const TEX_HZ := 15.0             # how often dust textures are re-uploaded
 const DUST_ALPHA := 0.85         # opacity of fully caked glass
 const DUST_COL := Color(0.8, 0.64, 0.46)
@@ -29,9 +31,8 @@ var _panes: Array[Dictionary] = []      # {name, center, basis, inward, size, w,
 var _front_arms: Array[Node3D] = []
 var _front_pivots: Array[Vector2] = []    # pane-local
 var _front_arm := 0.4
-var _rags: Array[Node3D] = []
 var _wipe_t := -1.0              # < 0 = wipers parked
-var _rag_t := -1.0
+var _side_t := -1.0
 var _prev_front := FRONT_REST
 var _tex_t := 0.0
 var _pending_dust := 0.0         # dust is added in batches (10 Hz) to keep the per-frame cost low
@@ -58,7 +59,7 @@ func _ready() -> void:
 	_drops_mat.albedo_texture = _speckle_texture(64, 70, 1, 3, 11)
 	_drops_mat.uv1_scale = Vector3(front.size.x / front.size.y, 1.0, 1.0)
 	_pane_mesh(front.size, front.center + (front.inward as Vector3) * 0.012, front.basis, _drops_mat)
-	# Wipers parked on the bottom edge of the windshield, and the rag.
+	# Wipers parked on the bottom edge of the windshield.
 	var black := StandardMaterial3D.new()
 	black.albedo_color = Color(0.05, 0.05, 0.06)
 	_front_arm = front.size.y * FRONT_ARM_SHARE
@@ -66,19 +67,6 @@ func _ready() -> void:
 		var pv := Vector2(-front.size.x * 0.5 + front.size.x * fx, -front.size.y * 0.5 + 0.03)
 		_front_pivots.append(pv)
 		_front_arms.append(_wiper(front, pv, _front_arm, FRONT_REST, black))
-	var rag_mat := StandardMaterial3D.new()
-	rag_mat.albedo_color = Color(0.92, 0.9, 0.84)
-	for pane in _panes:
-		if pane.name != "side":
-			continue
-		var rag := MeshInstance3D.new()
-		var b := BoxMesh.new()
-		b.size = Vector3(0.14, 0.12, 0.03)
-		rag.mesh = b
-		rag.material_override = rag_mat
-		rag.visible = false
-		add_child(rag)
-		_rags.append(rag)
 
 
 func _basis(d: Dictionary) -> Basis:
@@ -98,7 +86,7 @@ func tick(delta: float, rate: float, visible_now: bool) -> void:
 		_dust_t = 0.0
 	wet = maxf(wet - delta * 0.03, 0.0)          # water evaporates in the desert heat
 	_animate_wipers(delta)
-	_animate_rags(delta)
+	_animate_sides(delta)
 	_drops_mat.albedo_color.a = wet * 0.9
 	_tex_t += delta
 	if visible_now and _tex_t >= 1.0 / TEX_HZ:
@@ -108,12 +96,12 @@ func tick(delta: float, rate: float, visible_now: bool) -> void:
 				_upload(pane)
 
 
-## Wipe key: front + rear wipers sweep and the rag cleans the side windows.
+## Wipe key: front wipers sweep, washer rinses the rear, the side windows clear.
 func wipe() -> void:
 	if _wipe_t < 0.0:
 		_wipe_t = 0.0
-	if _rag_t < 0.0:
-		_rag_t = 0.0
+	if _side_t < 0.0:
+		_side_t = 0.0
 
 
 ## Splash the windshield (from the pond). Water also rinses some dust off every window.
@@ -227,7 +215,7 @@ func _sweep(pane: Dictionary, pivot: Vector2, arm: float, a0: float, a1: float) 
 	pane.dirty = true
 
 
-# --- Wipers + rag --------------------------------------------------------------
+# --- Wipers and washing --------------------------------------------------------
 
 ## Multiply a pane's dust by `keep` (0 = wash it all off, leaving a faint film).
 func _wash(pane: Dictionary, keep: float) -> void:
@@ -264,39 +252,37 @@ func _animate_wipers(delta: float) -> void:
 	_prev_front = front
 
 
-## The rag crosses each side window front-to-back in a slight wave, cleaning a band as it goes.
-func _animate_rags(delta: float) -> void:
-	if _rag_t < 0.0:
+## The side windows clear front to back: a soft edge sweeps across each one, dust fading out
+## smoothly over the feather band behind it rather than vanishing in a hard stripe.
+func _animate_sides(delta: float) -> void:
+	if _side_t < 0.0:
 		return
-	var t0 := _rag_t / RAG_TIME
-	_rag_t += delta
-	var t1 := minf(_rag_t / RAG_TIME, 1.0)
-	var r := 0
+	_side_t += delta
+	var t := minf(_side_t / SIDE_TIME, 1.0)
+	var edge := lerpf(-SIDE_FEATHER, 1.0, smoothstep(0.0, 1.0, t))   # where the clean edge is (0..1 across)
+	var k := 1.0 - exp(-14.0 * delta)                              # how much of the dust goes this frame
 	for pane in _panes:
 		if pane.name != "side":
 			continue
-		var rag := _rags[r]
-		r += 1
-		var size: Vector2 = pane.size
-		var basis: Basis = pane.basis
-		var lx := lerpf(-size.x * 0.5, size.x * 0.5, t1)
-		var ly := sin(t1 * TAU * 2.0) * size.y * 0.25
-		rag.position = pane.center + basis * Vector3(lx, ly, 0) + (pane.inward as Vector3) * 0.03
-		rag.basis = basis
-		rag.visible = t1 < 1.0
-		# Clear the band of columns the rag passed this frame (the whole height, it's a big rag).
 		var d: PackedFloat32Array = pane.dust
 		var w: int = pane.w
-		var c0 := int(floor(t0 * w)) - 1
-		var c1 := int(ceil(t1 * w)) + 1
-		# Texture columns run along the pane's local x, the same axis the rag travels.
-		for i in range(maxi(c0, 0), mini(c1, w)):
+		# Which way is "front" across this pane: columns nearer the car's nose clear first.
+		var front_first: bool = ((pane.basis as Basis).x).z < 0.0
+		for i in w:
+			var u := (i + 0.5) / w
+			if not front_first:
+				u = 1.0 - u
+			var clean := clampf((edge + SIDE_FEATHER - u) / SIDE_FEATHER, 0.0, 1.0)
+			if clean <= 0.0:
+				continue
+			var keep := 1.0 - k * clean
 			for j in pane.h:
-				d[j * w + i] *= 0.05
+				var idx: int = j * w + i
+				d[idx] = maxf(d[idx] * keep, 0.0) if t < 1.0 else minf(d[idx], 0.02)
 		pane.dust = d
 		pane.dirty = true
-	if t1 >= 1.0:
-		_rag_t = -1.0
+	if t >= 1.0:
+		_side_t = -1.0
 
 
 ## A wiper arm lying in the pane's plane, just inside it, pivoting about the pane's normal.
