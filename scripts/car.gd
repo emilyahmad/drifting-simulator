@@ -30,21 +30,21 @@ const HANDBRAKE_FORCE := 2200.0
 const ROLLING_RESIST := 30.0
 const AIR_DRAG := 0.45
 # Tires
-const LAT_STIFFNESS := 9000.0    # N per m/s of sideways slip
-const FRONT_MU := 1.35
-const REAR_MU := 1.25
-const DRIFT_GRIP := 0.4          # rear grip multiplier while power-sliding
-const HANDBRAKE_GRIP := 0.22
-const POWER_OVER_GRIP := 0.5     # full steer + full throttle at speed breaks the rear loose
-const POWER_OVER_SPEED := 8.0    # m/s (~30 km/h) before power-over kicks in
+const LAT_STIFFNESS := 12000.0   # N per m/s of sideways slip
+const FRONT_MU := 1.6
+const REAR_MU := 1.55
+const DRIFT_GRIP := 0.7          # rear grip multiplier while power-sliding
+const HANDBRAKE_GRIP := 0.3
+const POWER_OVER_GRIP := 0.9     # full steer + full throttle at speed breaks the rear loose
+const POWER_OVER_SPEED := 16.0   # m/s (~30 km/h) before power-over kicks in
 # Drift assists
-const DRIFT_SLIP_ANGLE := 0.15   # rad of body slip that counts as drifting
+const DRIFT_SLIP_ANGLE := 0.28   # rad of body slip that counts as drifting
 const COUNTERSTEER_ASSIST := 0.7
 const SPIN_LIMIT := 1.1          # rad (~63°); past this a stabilizer pulls the nose back
 # Angle hold: in a slide, the steering picks the drift angle and the car settles there.
 # Steering into the slide = deep angle, neutral = medium, countersteer = straighten out.
-const ANGLE_NEUTRAL := 0.5       # rad (~29°)
-const ANGLE_MAX := 0.9           # rad (~52°)
+const ANGLE_NEUTRAL := 0.35      # rad (~29°)
+const ANGLE_MAX := 0.7           # rad (~52°)
 const ANGLE_HOLD_TORQUE := 7000.0
 const ANGLE_HOLD_DAMP := 1100.0
 const HANDBRAKE_KICK := 3000.0   # yaw torque when you pull the handbrake while steering
@@ -53,11 +53,13 @@ const DRIFT_PUSH := 3200.0       # N along the travel direction so slides don't 
 # Responsiveness (snaking through traffic): how fast the front wheels follow the stick, and a
 # yaw assist that turns the car at the rate the steering asks for while the tyres grip, rather
 # than waiting for the body to roll and the tyres to build up slip.
-const STEER_RATE := 6.5          # rad/s turning in
-const STEER_RATE_RETURN := 9.0   # rad/s back to centre / flicking to the other side
+const STEER_RATE := 9.0          # rad/s turning in
+const STEER_RATE_RETURN := 13.0  # rad/s back to centre / flicking to the other side
 const WHEELBASE := 2.66
-const YAW_ASSIST := 16000.0      # N*m per rad/s of yaw-rate error
-const YAW_ASSIST_MAX := 9000.0
+const STEER_GRIP_USE := 2.6      # share of the tyres' grip a full-lock turn is allowed to ask for
+const STEER_MIN_LOCK := 0.07     # rad: never less lock than this at any speed
+const YAW_ASSIST := 24000.0      # N*m per rad/s of yaw-rate error
+const YAW_ASSIST_MAX := 13000.0
 
 const WHEEL_OFFSETS := [
 	Vector3(-0.86, 0.0, -1.38), Vector3(0.86, 0.0, -1.38),   # front L/R
@@ -309,7 +311,12 @@ func _physics_process(delta: float) -> void:
 	is_drifting = fwd_speed > 5.0 and absf(body_slip) > DRIFT_SLIP_ANGLE
 
 	# Steering: less lock at speed, full lock + auto countersteer while sliding.
-	var max_steer := lerpf(0.62, 0.3, clampf(fwd_speed / 40.0, 0.0, 1.0))
+	var max_steer := lerpf(0.62, 0.38, clampf(fwd_speed / 40.0, 0.0, 1.0))
+	# Don't ask for more turn than the tyres can hold: past that the car just pushes wide and the
+	# tail steps out. The cap is the lock at which lateral acceleration (v^2 * tan(steer) / wheelbase)
+	# reaches what the grip allows, so a full flick turns the car as hard as it can without a slide.
+	var grip_g := minf(FRONT_MU, REAR_MU * _rear_grip) * 9.81 * STEER_GRIP_USE
+	max_steer = minf(max_steer, maxf(atan(WHEELBASE * grip_g / maxf(fwd_speed * fwd_speed, 1.0)), STEER_MIN_LOCK))
 	var target := steer_in * max_steer
 	if is_drifting:
 		target = clampf(steer_in * 0.62 + body_slip * COUNTERSTEER_ASSIST, -0.8, 0.8)
@@ -324,7 +331,7 @@ func _physics_process(delta: float) -> void:
 		grip_target = HANDBRAKE_GRIP
 	elif is_drifting and throttle > 0.3:
 		grip_target = DRIFT_GRIP
-	elif throttle > 0.7 and absf(steer_in) > 0.7 and fwd_speed > POWER_OVER_SPEED:
+	elif throttle > 0.7 and absf(steer_in) > 0.9 and fwd_speed > POWER_OVER_SPEED:
 		grip_target = POWER_OVER_GRIP
 	elif is_drifting:
 		grip_target = 0.7
@@ -334,11 +341,11 @@ func _physics_process(delta: float) -> void:
 			or not is_drifting and absf(body_slip) < DRIFT_SLIP_ANGLE and _rear_grip < 0.9 and grip_target == 1.0)
 	if exiting:
 		grip_target = 1.0
-	var rate := 6.0 if grip_target < _rear_grip else (5.0 if exiting else 1.5)
+	var rate := 6.0 if grip_target < _rear_grip else (9.0 if exiting else 3.5)
 	_rear_grip = move_toward(_rear_grip, grip_target, delta * rate)
 
 	# Floppy body roll when cornering on grip; planted while sliding (blends over ~0.3 s).
-	var power_over := throttle > 0.7 and absf(steer_in) > 0.7 and fwd_speed > POWER_OVER_SPEED
+	var power_over := throttle > 0.7 and absf(steer_in) > 0.9 and fwd_speed > POWER_OVER_SPEED
 	var planted := is_drifting or handbrake or power_over
 	_force_h = move_toward(_force_h, DRIFT_FORCE_HEIGHT if planted else TIRE_FORCE_HEIGHT, delta * 1.2)
 	var space := get_world_3d().direct_space_state
@@ -604,15 +611,30 @@ func _build_cockpit() -> void:
 		_hands.add_child(hand)
 		if sx > 0.0:
 			_right_hand = hand
-		for part in [[Vector3(0.06, 0.085, 0.05), Vector3.ZERO, skin],
-				[Vector3(0.055, 0.055, 0.16), Vector3(sx * 0.01, -0.04, 0.1), skin],
-				[Vector3(0.085, 0.085, 0.2), Vector3(sx * 0.02, -0.07, 0.26), thobe]]:
+		# [mesh size, position, material, capsule?]: palm, four curled fingers, thumb, wrist, rounded sleeve.
+		var parts := []
+		parts.append([Vector3(0.075, 0.09, 0.035), Vector3.ZERO, skin, false])                         # palm
+		for k in 4:
+			var fx := (float(k) - 1.5) * 0.019
+			parts.append([Vector3(0.017, 0.016, 0.055), Vector3(fx, 0.045, -0.02), skin, false])    # finger over the rim
+			parts.append([Vector3(0.016, 0.05, 0.016), Vector3(fx, 0.07, -0.045), skin, false])     # fingertip curling round
+		parts.append([Vector3(0.022, 0.04, 0.025), Vector3(sx * -0.045, 0.0, -0.02), skin, false])  # thumb
+		parts.append([Vector3(0.05, 0.05, 0.1), Vector3(sx * 0.01, -0.05, 0.07), skin, false])      # wrist
+		parts.append([Vector3(0.07, 0.07, 0.24), Vector3(sx * 0.02, -0.075, 0.25), thobe, true])     # sleeve
+		for part in parts:
 			var m := MeshInstance3D.new()
-			var b := BoxMesh.new()
-			b.size = part[0]
-			m.mesh = b
+			if part[3]:
+				var cm := CapsuleMesh.new()
+				cm.radius = part[0].x * 0.5
+				cm.height = part[0].z
+				m.mesh = cm
+				m.rotation.x = deg_to_rad(90.0) + 0.35
+			else:
+				var b := BoxMesh.new()
+				b.size = part[0]
+				m.mesh = b
+				m.rotation.x = 0.35
 			m.position = part[1]
-			m.rotation.x = 0.35
 			m.material_override = part[2]
 			hand.add_child(m)
 

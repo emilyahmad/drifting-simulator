@@ -4,20 +4,25 @@
 ##     driver, and a few loose ones grazing. Speed at one and it lumbers off at a grumbling trot.
 ##   Black kites circling high over the city, wings held flat, a flap now and then.
 ##   Pigeon flocks wheeling over the rooftops - Cairo's pigeon towers let them out to fly.
-##   Pigeons pecking about on the ground: a car comes (yours or anyone's), and the whole lot burst
-##     up in a clatter of wings and scatter.
+##   Pigeons on the pavements along the streets: strutting with a bobbing head, pecking, looking
+##     about, cooing now and then. A car comes (yours or anyone's), and the whole lot burst up in
+##     a clatter of wings and scatter.
 ##   White egrets standing on the Nile quays; they lift off and cross the river if you come by.
 ## All of it lives around the player and is recycled as you drive.
 extends Node3D
 
 const PS2 := preload("res://scripts/ps2.gd")
+const AnimalVoices := preload("res://scripts/animal_voices.gd")
 
 const SEE := 260.0
 const KITES := 8
 const FLOCKS := 5
 const FLOCK_SIZE := 12
-const PECKERS := 8              # groups of pigeons on the ground...
-const PECK_SIZE := 8            # ...this many in each
+const PECKERS := 12             # groups of pigeons on the ground...
+const PECK_SIZE := 7            # ...this many in each
+const PAVE_STEP := 16.0         # m between candidate pavement spots along a street
+const PAVE_CELL := 48.0
+const COO_RANGE := 45.0         # m: ground pigeons only coo when you're this close
 const EGRETS := 12
 const CAMELS_LOOSE := 7
 const CAMEL_TRAIN := 5
@@ -42,11 +47,15 @@ var _egrets: Array[Dictionary] = []
 var _camels: Array[Dictionary] = []
 var _train := {}
 var _flap_sfx: AudioStreamWAV
+var _coos: Array = []
+var _pave := {}                  # Vector2i cell -> PackedVector2Array of pavement spots beside streets
 
 
 func _ready() -> void:
 	_rng.seed = 3131
 	_flap_sfx = _flap_sound()
+	_coos = AnimalVoices.build_pigeon()["coo"]
+	_build_pavements()
 	for i in KITES:
 		var b := _bird("kite")
 		_kites.append({"b": b, "centre": Vector2.ZERO, "r": _rng.randf_range(30.0, 70.0), "h": _rng.randf_range(45.0, 90.0),
@@ -61,13 +70,20 @@ func _ready() -> void:
 	for g in PECKERS:
 		var birds: Array = []
 		for i in PECK_SIZE:
-			birds.append({"b": _bird("pigeon"), "pos": Vector3.ZERO, "vel": Vector3.ZERO, "yaw": 0.0, "ph": _rng.randf() * TAU})
+			birds.append({"b": _pigeon(), "pos": Vector3.ZERO, "vel": Vector3.ZERO, "yaw": 0.0, "ph": _rng.randf() * TAU,
+					"mode": "peck", "mt": _rng.randf_range(0.2, 2.0), "gait": _rng.randf() * TAU})
 		var sfx := AudioStreamPlayer3D.new()
 		sfx.stream = _flap_sfx
 		sfx.unit_size = 5.0
 		sfx.max_distance = 50.0
 		add_child(sfx)
-		_peckers.append({"birds": birds, "centre": Vector2.ZERO, "state": "off", "t": 0.0, "sfx": sfx})
+		var coo := AudioStreamPlayer3D.new()
+		coo.unit_size = 4.0
+		coo.max_distance = COO_RANGE
+		coo.volume_db = -7.0
+		add_child(coo)
+		_peckers.append({"birds": birds, "centre": Vector2.ZERO, "state": "off", "t": 0.0, "sfx": sfx,
+				"coo": coo, "coo_t": _rng.randf_range(2.0, 8.0)})
 	for i in EGRETS:
 		_egrets.append({"b": _bird("egret"), "pos": Vector3.ZERO, "state": "off", "t": 0.0, "from": Vector3.ZERO, "to": Vector3.ZERO, "yaw": 0.0})
 	_build_camels()
@@ -121,13 +137,114 @@ func _bird(kind: String) -> Dictionary:
 	return {"node": n, "wings": wings, "legs": legs, "k": k}
 
 
+## A ground pigeon, the same rig as _bird (wings, legs) but properly built: plump breast, glossy
+## neck, a head on its own pivot (it bobs and pecks), beak and eyes, barred wings folded on its
+## back (swapped for spread ones in flight), tail and pink feet. Mostly blue-grey, some dark,
+## pale or brown.
+func _pigeon() -> Dictionary:
+	var n := Node3D.new()
+	n.visible = false
+	n.scale = Vector3.ONE * 1.15
+	add_child(n)
+	var roll := _rng.randf()
+	var body: Color
+	var wing: Color
+	var head: Color
+	var bar: Color
+	var neck: Color
+	if roll < 0.6:
+		body = Color(0.52, 0.55, 0.62)
+		wing = Color(0.6, 0.63, 0.7)
+		head = Color(0.4, 0.43, 0.5)
+		bar = Color(0.2, 0.21, 0.25)
+		neck = Color(0.22, 0.5, 0.42)
+	elif roll < 0.75:
+		body = Color(0.26, 0.27, 0.3)
+		wing = Color(0.3, 0.31, 0.35)
+		head = Color(0.2, 0.21, 0.24)
+		bar = Color(0.12, 0.12, 0.14)
+		neck = Color(0.3, 0.4, 0.35)
+	elif roll < 0.87:
+		body = Color(0.86, 0.86, 0.84)
+		wing = Color(0.7, 0.7, 0.72)
+		head = Color(0.8, 0.8, 0.78)
+		bar = Color(0.45, 0.45, 0.5)
+		neck = Color(0.5, 0.6, 0.55)
+	else:
+		body = Color(0.5, 0.34, 0.28)
+		wing = Color(0.58, 0.4, 0.32)
+		head = Color(0.4, 0.28, 0.24)
+		bar = Color(0.3, 0.2, 0.17)
+		neck = Color(0.4, 0.45, 0.35)
+	var g := _rng.randf_range(0.92, 1.08)
+	body *= g
+	wing *= g
+	_box(n, Vector3(0.13, 0.12, 0.26), Vector3.ZERO, body)
+	_box(n, Vector3(0.12, 0.13, 0.1), Vector3(0, 0.02, -0.11), body.lightened(0.08))          # puffed breast
+	_box(n, Vector3(0.09, 0.02, 0.14), Vector3(0, -0.01, 0.2), bar)                            # tail
+	_box(n, Vector3(0.075, 0.09, 0.07), Vector3(0, 0.075, -0.14), neck)                        # glossy neck
+	var hp := Node3D.new()                                                                       # head pivot
+	hp.position = Vector3(0, 0.115, -0.17)
+	n.add_child(hp)
+	_box(hp, Vector3(0.06, 0.055, 0.07), Vector3(0, 0, -0.01), head)
+	_box(hp, Vector3(0.016, 0.014, 0.035), Vector3(0, -0.005, -0.055), Color(0.25, 0.22, 0.2))  # beak
+	_box(hp, Vector3(0.02, 0.018, 0.012), Vector3(0, 0.004, -0.04), Color(0.9, 0.9, 0.88))      # cere
+	for s in [-1.0, 1.0]:
+		_box(hp, Vector3(0.012, 0.014, 0.014), Vector3(s * 0.031, 0.008, -0.02), Color(0.95, 0.5, 0.1))   # eyes
+	var legs: Array = []
+	for s in [-0.03, 0.03]:
+		var leg := _box(n, Vector3(0.016, 0.1, 0.016), Vector3(s, -0.1, 0.02), Color(0.78, 0.32, 0.34))
+		_box(leg, Vector3(0.04, 0.01, 0.05), Vector3(0, -0.055, -0.015), Color(0.78, 0.32, 0.34))
+		legs.append(leg)
+	# Folded wings along the back (barred), and spread ones for flight.
+	var folded := Node3D.new()
+	n.add_child(folded)
+	for s in [-1.0, 1.0]:
+		_box(folded, Vector3(0.04, 0.06, 0.2), Vector3(s * 0.062, 0.012, 0.04), wing)
+		_box(folded, Vector3(0.042, 0.062, 0.012), Vector3(s * 0.062, 0.012, 0.0), bar)
+		_box(folded, Vector3(0.042, 0.062, 0.012), Vector3(s * 0.062, 0.012, 0.055), bar)
+	var wings: Array = []
+	for s in [-1.0, 1.0]:
+		var pv := Node3D.new()
+		pv.position = Vector3(s * 0.05, 0.03, 0)
+		pv.visible = false
+		n.add_child(pv)
+		_box(pv, Vector3(0.24, 0.015, 0.14), Vector3(s * 0.12, 0, 0), wing)
+		_box(pv, Vector3(0.18, 0.015, 0.09), Vector3(s * 0.32, 0, 0.02), wing.darkened(0.25))
+		_box(pv, Vector3(0.24, 0.016, 0.02), Vector3(s * 0.12, 0, 0.02), bar)
+		wings.append(pv)
+	return {"node": n, "wings": wings, "legs": legs, "k": 1.15, "head": hp, "folded": folded}
+
+
+## Head pose: `dip` 0..1 is a peck, `bob` the forward-and-back strut of a walking pigeon.
+func _head(b: Dictionary, dip: float, bob: float) -> void:
+	var hp: Node3D = b.get("head")
+	if hp == null:
+		return
+	hp.rotation.x = -dip * 0.9
+	hp.position = Vector3(0, 0.115 - dip * 0.05, -0.17 - dip * 0.04 + bob)
+
+
 func _flap(b: Dictionary, amount: float, rate: float, ph: float) -> void:
+	_spread(b, true)
 	var a := sin(_t * rate + ph) * amount
 	(b.wings[0] as Node3D).rotation.z = a
 	(b.wings[1] as Node3D).rotation.z = -a
 
 
+## Detailed pigeons swap between folded wings (on the ground) and spread ones (in the air).
+func _spread(b: Dictionary, on: bool) -> void:
+	var f: Node3D = b.get("folded")
+	if f == null or f.visible != on:
+		return
+	f.visible = not on
+	for w in b.wings:
+		(w as Node3D).visible = on
+
+
 func _fold(b: Dictionary) -> void:
+	_spread(b, false)
+	_head(b, 0.0, 0.0)
 	(b.wings[0] as Node3D).rotation.z = -0.25
 	(b.wings[1] as Node3D).rotation.z = 0.25
 
@@ -192,10 +309,13 @@ func _update_peckers(delta: float, pp: Vector2, cars: Array) -> void:
 		var c: Vector2 = g.centre
 		match g.state:
 			"off":
-				var spot := _ring_spot(pp, NEAR, FAR)
+				var spot := _pavement_spot(pp, NEAR, FAR) if _rng.randf() < 0.8 else Vector2.INF
+				if spot == Vector2.INF:
+					spot = _ring_spot(pp, NEAR, FAR)
 				if not map.is_occupied(spot) and absf(spot.x) < map.half - 30.0 and absf(spot.y) < map.half - 30.0:
 					g.centre = spot
 					g.state = "ground"
+					g.coo_t = _rng.randf_range(2.0, 9.0)
 					for e in g.birds:
 						var o := Vector2(_rng.randf_range(-2.5, 2.5), _rng.randf_range(-2.5, 2.5))
 						e.pos = Vector3(spot.x + o.x, 0.18, spot.y + o.y)
@@ -207,13 +327,19 @@ func _update_peckers(delta: float, pp: Vector2, cars: Array) -> void:
 						_fold(e.b)
 						_set_legs(e.b, true)
 			"ground":
-				# Pecking about: heads bobbing, the odd little shuffle.
+				# Pottering about: each one pecks, struts a few steps (head bobbing) or looks around.
 				for e in g.birds:
-					var node: Node3D = e.b.node
-					node.rotation.x = maxf(sin(_t * 5.0 + e.ph), 0.0) * 0.5
-					if _rng.randf() < 0.4 * delta:
-						e.yaw += _rng.randf_range(-1.2, 1.2)
-						node.rotation.y = e.yaw
+					_pigeon_step(e, g, delta)
+				g.coo_t -= delta
+				if g.coo_t <= 0.0:
+					g.coo_t = _rng.randf_range(5.0, 14.0)
+					var cp: AudioStreamPlayer3D = g.coo
+					if c.distance_to(pp) < COO_RANGE and not cp.playing and not _coos.is_empty():
+						var who: Dictionary = g.birds[_rng.randi() % g.birds.size()]
+						cp.global_position = who.pos
+						cp.stream = _coos[_rng.randi() % _coos.size()]
+						cp.pitch_scale = _rng.randf_range(0.9, 1.12)
+						cp.play()
 				var spooked := false
 				for cv in cars:
 					if (cv[0] as Vector2).distance_to(c) < FLUSH + (cv[1] as Vector2).length() * 0.4 and (cv[1] as Vector2).length() > 2.0:
@@ -231,6 +357,7 @@ func _update_peckers(delta: float, pp: Vector2, cars: Array) -> void:
 						e.vel = Vector3(dir.x * _rng.randf_range(4.0, 7.0), _rng.randf_range(4.5, 7.5), dir.y * _rng.randf_range(4.0, 7.0))
 						e.yaw = atan2(-e.vel.x, -e.vel.z)
 						_set_legs(e.b, false)
+						_head(e.b, 0.0, 0.0)
 				elif c.distance_to(pp) > FAR + 60.0:
 					_hide_group(g)
 			"flush":
@@ -246,6 +373,80 @@ func _update_peckers(delta: float, pp: Vector2, cars: Array) -> void:
 					_flap(e.b, 0.9, 22.0, e.ph)
 				if g.t > 6.0:
 					_hide_group(g)
+
+
+## One ground pigeon for a frame: pick a new thing to do now and then, then do it.
+func _pigeon_step(e: Dictionary, g: Dictionary, delta: float) -> void:
+	var node: Node3D = e.b.node
+	e.mt -= delta
+	if e.mt <= 0.0:
+		var r := _rng.randf()
+		e.mode = "peck" if r < 0.5 else ("walk" if r < 0.85 else "look")
+		e.mt = _rng.randf_range(1.0, 2.6)
+		if e.mode == "walk":
+			var goal: Vector2 = (g.centre as Vector2) + Vector2(_rng.randf_range(-3.5, 3.5), _rng.randf_range(-3.5, 3.5))
+			var d := goal - Vector2(e.pos.x, e.pos.z)
+			e.yaw = atan2(-d.x, -d.y)
+		elif e.mode == "look":
+			e.yaw += _rng.randf_range(-1.6, 1.6)
+	node.rotation.y = lerp_angle(node.rotation.y, e.yaw, 1.0 - exp(-8.0 * delta))
+	match e.mode:
+		"peck":
+			var dip := pow(maxf(sin(_t * 7.0 + e.ph), 0.0), 2.0)
+			_head(e.b, dip, 0.0)
+		"walk":
+			e.gait += delta * 9.0
+			var fwd := Vector3(-sin(e.yaw), 0.0, -cos(e.yaw))
+			e.pos = (e.pos as Vector3) + fwd * 0.55 * delta
+			node.position = e.pos
+			_head(e.b, 0.0, 0.03 * sin(e.gait))
+		_:
+			_head(e.b, 0.0, 0.0)
+
+
+## Spots on the pavements beside the streets, bucketed in PAVE_CELL squares.
+func _build_pavements() -> void:
+	for r in map.get_roads():
+		var w: float = r["w"]
+		if w < 6.0:
+			continue
+		var pts: Array = r["p"]
+		for i in pts.size() - 1:
+			var a := Vector2(pts[i][0], pts[i][1])
+			var b := Vector2(pts[i + 1][0], pts[i + 1][1])
+			var seg_len := a.distance_to(b)
+			if seg_len < 1.0:
+				continue
+			var d := (b - a) / seg_len
+			var nrm := Vector2(-d.y, d.x)
+			var steps := maxi(1, int(seg_len / PAVE_STEP))
+			for k in steps:
+				var p := a + d * (seg_len * (float(k) + _rng.randf()) / steps)
+				p += nrm * (1.0 if _rng.randf() < 0.5 else -1.0) * (w * 0.5 + _rng.randf_range(0.9, 2.6))
+				var key := Vector2i(floori(p.x / PAVE_CELL), floori(p.y / PAVE_CELL))
+				var cell: PackedVector2Array = _pave.get(key, PackedVector2Array())
+				cell.append(p)
+				_pave[key] = cell
+
+
+## A random pavement spot between lo and hi from pp (Vector2.INF if there's none to be had).
+func _pavement_spot(pp: Vector2, lo: float, hi: float) -> Vector2:
+	var ring := _ring_spot(pp, lo, hi)
+	var cell := Vector2i(floori(ring.x / PAVE_CELL), floori(ring.y / PAVE_CELL))
+	var best := Vector2.INF
+	for attempt in 6:
+		var key := Vector2i(cell.x + _rng.randi_range(-1, 1), cell.y + _rng.randi_range(-1, 1))
+		if not _pave.has(key):
+			continue
+		var list: PackedVector2Array = _pave[key]
+		if list.is_empty():
+			continue
+		var p := list[_rng.randi() % list.size()]
+		var d := p.distance_to(pp)
+		if d >= lo and d <= hi and not map.is_occupied(p):
+			best = p
+			break
+	return best
 
 
 func _hide_group(g: Dictionary) -> void:

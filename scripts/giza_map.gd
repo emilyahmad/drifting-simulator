@@ -107,13 +107,8 @@ func _river_roads() -> void:
 	for ri in _roads.size():
 		var r: Dictionary = _roads[ri]
 		var pts: Array = r["p"]
-		var west := false
-		var east := false
-		for q in pts:
-			var off: float = q[0] - nile_x(q[1])
-			west = west or off < -NILE_W * 0.5
-			east = east or off > NILE_W * 0.5
-		if west and east and float(r["w"]) >= BRIDGE_MIN_W:
+		var crossing := float(r["w"]) >= BRIDGE_MIN_W and _links_land(pts)
+		if crossing:
 			var idx := kept.size()
 			kept.append(r)
 			for i in range(1, pts.size()):
@@ -169,6 +164,37 @@ func _river_roads() -> void:
 				if not _bridge_grid.has(k):
 					_bridge_grid[k] = []
 				_bridge_grid[k].append(br)
+
+
+## Which bit of land p is on: -1 west bank, 0 Gezira island, 1 east bank (2 if it's in the water).
+func _land_side(p: Vector2) -> int:
+	if in_water(p):
+		return 2
+	var dx := p.x - nile_x(p.y)
+	if absf(dx) < island_half(p.y):
+		return 0
+	return -1 if dx < 0.0 else 1
+
+
+## Does this road run from one bit of land to a different one across water (bank to bank, or
+## bank to the island and on)? Those become bridges; roads that only dip in and out are cut.
+func _links_land(pts: Array) -> bool:
+	var before := 2
+	var wet := false
+	for i in range(1, pts.size()):
+		var a := Vector2(pts[i - 1][0], pts[i - 1][1])
+		var b := Vector2(pts[i][0], pts[i][1])
+		var n := maxi(1, ceili(a.distance_to(b) / 4.0))
+		for k in n + (1 if i == pts.size() - 1 else 0):
+			var side := _land_side(a.lerp(b, float(k) / n))
+			if side == 2:
+				wet = true
+			else:
+				if wet and before != 2 and side != before:
+					return true
+				wet = false
+				before = side
+	return false
 
 
 ## Is p on a bridge deck (within `margin` of its edge)?

@@ -23,7 +23,10 @@ const SAVE_PATH := "user://riyadh_drift.cfg"
 
 enum State { MENU, PLAYING, CINEMATIC }
 
-const CINE_TIME := 6.0         # drone shot length (s)
+const CINE_TIME := 6.0         # drone shot length (s) the first time you find a landmark
+const CINE_TIME_REPEAT := 4.5  # ...and on later passes, when you keep control of the car
+const CINE_COOLDOWN := 90.0    # s before the same landmark shows its shot again
+const CINE_STYLES := ["orbit", "crane", "flyby"]
 const CINE_BLEND := 1.2        # blend-in from the player camera (s)
 const CINE_SWEEP := deg_to_rad(200.0)
 # Two-finger swipe camera (trackpad pan gesture / two-finger touch drag).
@@ -60,6 +63,10 @@ var discovered := {}      # landmark id -> true (saved)
 var _inside := {}         # landmark id -> currently inside its area
 # Discovery drone shot
 var _cine_t := 0.0
+var _cine_len := CINE_TIME
+var _cine_style := "orbit"
+var _cine_last_style := ""
+var _cine_seen := {}           # landmark id -> when (s) its shot last played
 var _cine_centre := Vector3.ZERO
 var _cine_radius := 40.0
 var _cine_a0 := 0.0
@@ -294,8 +301,11 @@ func _check_landmarks() -> void:
 				discovered[lm["id"]] = true
 				_save()
 			hud.discover(lm["name"], lm["ar"], is_new)
-			if is_new:
-				_start_cinematic(lm)
+			var now := Time.get_ticks_msec() / 1000.0
+			var cooled: bool = now - float(_cine_seen.get(lm["id"], -1.0e9)) > CINE_COOLDOWN
+			if is_new or (cooled and not hud.pursuit):
+				_cine_seen[lm["id"]] = now
+				_start_cinematic(lm, not is_new)
 				return
 		elif was and d > lm["r"] + 20.0:
 			_inside[lm["id"]] = false
@@ -303,11 +313,17 @@ func _check_landmarks() -> void:
 
 # --- Discovery drone shot ------------------------------------------------------
 
-## Blend from the player's camera into an orbit around the landmark, rising and pushing in.
-func _start_cinematic(lm: Dictionary) -> void:
+## Blend from the player's camera into a shot of the landmark. The first time, a drone orbit
+## that rising and pushing in while the car brakes to a stop; later passes pick a different angle
+## (orbit, crane or low flyby) and are shorter, and you keep driving.
+func _start_cinematic(lm: Dictionary, repeat := false) -> void:
 	state = State.CINEMATIC
-	car.input_enabled = false     # car brakes to a stop while the shot plays
-	mobile_controls.set_active(false)
+	car.input_enabled = repeat    # first time: the car brakes to a stop while the shot plays
+	mobile_controls.set_active(repeat and mobile)
+	_cine_len = CINE_TIME_REPEAT if repeat else CINE_TIME
+	var styles := CINE_STYLES.filter(func(x): return x != _cine_last_style)
+	_cine_style = "orbit" if not repeat else styles[randi() % styles.size()]
+	_cine_last_style = _cine_style
 	var cur := get_viewport().get_camera_3d()
 	_cine_from = cur.global_transform
 	var c: Vector2 = lm["pos"]
@@ -318,7 +334,7 @@ func _start_cinematic(lm: Dictionary) -> void:
 	_cine_dir = 1.0 if randf() < 0.5 else -1.0
 	_cine_t = 0.0
 	menu_cam.h_offset = 0.0
-	menu_cam.fov = 60.0
+	menu_cam.fov = 70.0 if _cine_style == "flyby" else 60.0
 	car.set_cockpit_view(false)
 	menu_cam.global_transform = _cine_from
 	menu_cam.make_current()
@@ -327,16 +343,31 @@ func _start_cinematic(lm: Dictionary) -> void:
 
 func _update_cinematic(delta: float) -> void:
 	_cine_t += delta
-	var k := clampf(_cine_t / CINE_TIME, 0.0, 1.0)
+	var k := clampf(_cine_t / _cine_len, 0.0, 1.0)
 	var e := k * k * (3.0 - 2.0 * k)      # ease in/out
-	var a := _cine_a0 + _cine_dir * CINE_SWEEP * e
-	var r := lerpf(_cine_radius * 1.15, _cine_radius * 0.8, e)
-	var pos := _cine_centre + Vector3(cos(a) * r, lerpf(7.0, 20.0, e), sin(a) * r)
+	var a := _cine_a0
+	var r := _cine_radius
+	var height := 7.0
+	var aim := _cine_centre + Vector3.UP * 4.0
+	match _cine_style:
+		"crane":     # up from the foot of the landmark, tilting to follow it skyward
+			r = _cine_radius * 1.0
+			height = lerpf(2.0, 28.0, e)
+			aim = _cine_centre + Vector3.UP * lerpf(2.0, 10.0, e)
+		"flyby":     # a low sweep past it
+			a = _cine_a0 + _cine_dir * deg_to_rad(80.0) * e
+			r = lerpf(_cine_radius * 1.0, _cine_radius * 0.7, e)
+			height = lerpf(3.5, 8.0, e)
+		_:           # drone orbit
+			a = _cine_a0 + _cine_dir * CINE_SWEEP * (e if _cine_len >= CINE_TIME else e * 0.7)
+			r = lerpf(_cine_radius * 1.15, _cine_radius * 0.8, e)
+			height = lerpf(7.0, 20.0, e)
+	var pos := _cine_centre + Vector3(cos(a) * r, height, sin(a) * r)
 	pos.y = maxf(pos.y, terrain.height_at(pos.x, pos.z) + 3.0)
-	var orbit := Transform3D(Basis.IDENTITY, pos).looking_at(_cine_centre + Vector3.UP * 4.0, Vector3.UP)
+	var orbit := Transform3D(Basis.IDENTITY, pos).looking_at(aim, Vector3.UP)
 	var blend := smoothstep(0.0, CINE_BLEND, _cine_t)
 	menu_cam.global_transform = _cine_from.interpolate_with(orbit, blend)
-	if _cine_t >= CINE_TIME:
+	if _cine_t >= _cine_len:
 		_end_cinematic()
 
 

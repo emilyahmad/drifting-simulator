@@ -54,6 +54,8 @@ const LOD_DIST := 130.0        # cars further than this from the player think on
 const LOD_EVERY := 3           # ...this many ticks (their bodies keep the last velocity between)
 const SQUEEZE_AFTER := 3.0     # s stopped behind a car before pulling round it
 const NOSE_AFTER := 9.0        # s stopped before nosing through regardless
+const UTURN_AFTER := 6.0       # s stopped in a queue before giving up on this street and turning round
+const JAM_LOOK := 25.0         # m into a street a driver looks to see if it's backed up
 const NOSE_TIME := 2.5
 const RECKLESS_SHARE := 0.15
 const RECKLESS_MAX_SPEED := 22.0      # ~80 km/h
@@ -63,14 +65,20 @@ const KNOCK_DV := 1.4                 # m/s off what it was told to do = somethi
 const KNOCK_SPIN := 0.7               # rad/s likewise
 const WRECK_WAIT := Vector2(3.0, 8.0) # s it sits after coming to rest, before driving on
 const COPS := 16                      # patrol cars among the traffic
-const SPEED_LIMIT := 70.0             # km/h: faster than this...
-const COP_SEE := 50.0                 # ...this close to a cop starts a chase
-const COP_JOIN := 140.0               # other cops this close join in
-const MAX_CHASERS := 4
-const CHASE_SPEED := 36.0             # m/s top speed of a chasing cop (~130 km/h)
+const CHASE_SPEED_MPH := 150.0        # go faster than this...
+const CHASE_SPEED_KMH := CHASE_SPEED_MPH * 1.609344
+const COP_NEAR := 18.0                # m: ...this close to a cop and it comes after you
+const COP_JOIN := 90.0                # other cops this close join in
+const MAX_CHASERS := 2
+const CHASE_GRACE := 3.0              # s a cop sits with its siren on, sizing you up, before it pulls out
+const CHASE_SPEED := 30.0             # m/s top speed of a chasing cop (~108 km/h): you can outrun them
 const CHASE_TURN := 2.6               # rad/s
-const LOSE_DIST := 230.0              # m: further than this from every chaser...
+const SIGHT := 160.0                  # m: how far a patrol car can pick you out, given a clear line of sight
+const LOSE_DIST := 110.0              # m: further than this from every chaser, or out of all their sight...
 const LOSE_TIME := 5.0                # ...for this long and you've lost them
+const SIREN_NEAR := 12.0              # m: siren at full volume inside this...
+const SIREN_FAR := 260.0              # m: ...fading smoothly to silence by this (past LOSE_DIST)
+const SIREN_DB := -3.0
 const CATCH_DIST := 14.0              # stopped this close to a chaser...
 const CATCH_TIME := 2.5               # ...for this long and you're caught
 
@@ -96,8 +104,10 @@ var _player_honking := false
 var _siren := Siren.new()
 var _chase := false
 var _lose_t := 0.0
+var _last_known := Vector2.ZERO        # where a chaser last had eyes on the player
 var _catch_t := 0.0
-var _cop_tex := {}                # model -> washed-out (white) copy of its texture
+var _civ_models: Array[int] = []  # CarModels.TRAFFIC entries ordinary traffic may use (everything but police cars)
+var _cop_models: Array[int] = []  # ...and the ones reserved for the police
 var _flash_t := 0.0
 var _cooldown := 0.0              # s after a chase before another can start
 
@@ -107,11 +117,20 @@ func _ready() -> void:
 	_horns.start()
 	_siren.start()
 	_index()
+	# Police cars are only ever the pack's police models, and nobody else drives those.
+	for m in CarModels.TRAFFIC.size():
+		if String(CarModels.TRAFFIC[m]["name"]).contains("POLICE"):
+			_cop_models.append(m)
+		else:
+			_civ_models.append(m)
 	for i in COUNT:
-		var c := _make(i % CarModels.TRAFFIC.size())
-		if i < COPS:
-			_police(c, i % CarModels.TRAFFIC.size())
-		_cars.append(c)
+		if i < COPS and not _cop_models.is_empty():
+			var model := _cop_models[i % _cop_models.size()]
+			var c := _make(model)
+			_police(c, model)
+			_cars.append(c)
+		else:
+			_cars.append(_make(_civ_models[i % _civ_models.size()]))
 
 
 func _exit_tree() -> void:
@@ -219,7 +238,8 @@ func _make(model: int) -> Dictionary:
 			"pass_obj": null, "pass_t": 0.0,
 			"cmd_v": Vector3.ZERO, "cmd_w": 0.0, "knocked": false, "knock_t": 0.0, "wreck": 0.0,
 			"cop": false, "chasing": false, "chase_stuck": 0.0, "back_t": 0.0, "lights": null,
-			"siren": null, "light": null, "vis": vis, "nose": 0.0}
+			"siren": null, "light": null, "vis": vis, "nose": 0.0,
+			"leaving": false, "leave_wait": 0.0, "leave_t": 0.0, "sees": true}
 
 
 ## Put a car on a random street between SPAWN_NEAR and SPAWN_FAR from the player.
@@ -269,6 +289,7 @@ func _spawn(c: Dictionary) -> bool:
 		c.blocked = 0.0
 		c.halt = 0.0
 		c.passing = false
+		c.leaving = false
 		_unknock(c)
 		_place(c, 1.0, true)
 		c.body.visible = true
@@ -378,10 +399,50 @@ func _turn(c: Dictionary) -> void:
 			c.dir = -c.dir               # U-turn
 			c.s = end_s
 		return
-	var pick: Array = options[_rng.randi() % options.size()]
+	# Prefer the streets that aren't backed up (a stopped car near the entrance counts for most).
+	var weights := []
+	var total := 0.0
+	for o in options:
+		var wgt := 1.0 / (1.0 + _jam_score(o[0], o[1], o[2], c))
+		weights.append(wgt)
+		total += wgt
+	var roll := _rng.randf() * total
+	var pick: Array = options[options.size() - 1]
+	for k in options.size():
+		roll -= weights[k]
+		if roll <= 0.0:
+			pick = options[k]
+			break
 	var keep_speed: float = c.speed
 	_set_road(c, pick[0], pick[1], pick[2])
 	c.speed = minf(keep_speed, c.target)
+
+
+## How backed-up street `ri` looks from its start `s` heading `dir`: the cars ahead on it around
+## JAM_LOOK m in, a stopped one counting four times a moving one.
+func _jam_score(ri: int, s: float, dir: int, me: Dictionary) -> float:
+	var p: Vector2 = _at(ri, clampf(s + JAM_LOOK * dir, 0.0, _length(ri)))[0]
+	var cell := Vector2i(floori(p.x / NEAR_CELL), floori(p.y / NEAR_CELL))
+	var score := 0.0
+	for dx in range(-1, 2):
+		for dz in range(-1, 2):
+			var bucket = _near.get(Vector2i(cell.x + dx, cell.y + dz))
+			if bucket == null:
+				continue
+			for o in bucket:
+				if o.road == ri and not is_same(o, me) and (o.pos as Vector2).distance_to(p) < 30.0:
+					score += 2.0 if o.speed < 1.0 else 0.5
+	return score
+
+
+## Is there room to turn round here: the spot 10 m on in the other direction, in this car's lane
+## of that carriageway, free of cars?
+func _uturn_clear(c: Dictionary) -> bool:
+	var d2: int = -int(c.dir)
+	var at: Array = _at(c.road, clampf(float(c.s) + 10.0 * d2, 0.0, _length(c.road)))
+	var d: Vector2 = (at[1] as Vector2) * d2
+	var p: Vector2 = (at[0] as Vector2) + Vector2(-d.y, d.x) * float(c.lane_home)
+	return _clear_of_cars(c, p, 7.0)
 
 
 ## Steer the body to the car's spot on its road; `blend` eases it there (smooths junction hops
@@ -526,6 +587,9 @@ func _physics_process(delta: float) -> void:
 			continue
 		if c.chasing:
 			continue
+		if c.leaving:
+			_leave_drive(c, delta, pp)
+			continue
 		var far: bool = (c.pos as Vector2).distance_squared_to(pp) > LOD_DIST * LOD_DIST
 		if far and not c.knocked and (_tick + ci) % LOD_EVERY != 0:
 			continue
@@ -570,6 +634,14 @@ func _physics_process(delta: float) -> void:
 		c.lane_v = (new_lane - float(c.lane)) / dt
 		c.lane = new_lane
 		c.stuck = c.stuck + dt if c.speed < 0.3 and c.halt <= 0.0 else 0.0
+		# Stuck in a queue on a two-way street for a while: give up and go the other way.
+		if by_car and not c.reckless and c.stuck > UTURN_AFTER and c.nose <= 0.0 and not c.passing \
+				and _oneway[c.road] == 0 and (c.pos as Vector2).distance_to(pp) > 20.0 and _uturn_clear(c):
+			c.dir = -c.dir
+			c.lane = c.lane_home
+			c.lane_goal = c.lane_home
+			c.stuck = 0.0
+			c.speed = 0.0
 		c.s += c.speed * dt * c.dir
 		if c.s > _length(c.road) or c.s < 0.0:
 			_turn(c)
@@ -743,72 +815,24 @@ func _play(c: Dictionary) -> void:
 # --- Police -------------------------------------------------------------------------------
 
 ## Turn a traffic car into a patrol car: washed white, a blue stripe down each side, a light bar.
+## Marks a car as a patrol car: it's one of the pack's own police models, left exactly as it is
+## (no repaint, stripes or extra light bar), plus a siren and a flashing light for pursuits.
 func _police(c: Dictionary, model: int) -> void:
 	c.cop = true
+	c.lights = []
 	var vis: MeshInstance3D = c.vis
-	if not _cop_tex.has(model):
-		var src = (vis.material_override as ShaderMaterial).get_shader_parameter("albedo_tex")
-		var tex: Texture2D = null
-		if src is Texture2D:
-			var img: Image = (src as Texture2D).get_image().duplicate()
-			if img.is_compressed():
-				img.decompress()
-			img.convert(Image.FORMAT_RGBA8)
-			for y in img.get_height():
-				for x in img.get_width():
-					var col := img.get_pixel(x, y)
-					var l := col.get_luminance()
-					# Paintwork (bright) goes white; glass, tyres and trim (dark) stay dark.
-					var w := smoothstep(0.18, 0.4, l)
-					img.set_pixel(x, y, Color(l, l, l * 1.05).lerp(Color(0.93, 0.94, 0.96), w))
-			tex = ImageTexture.create_from_image(img)
-		_cop_tex[model] = PS2.material(Color.WHITE, tex, false, 1.0, 0.7)
-	vis.material_override = _cop_tex[model]
 	var size: Vector3 = Vector3(vis.get_aabb().size.x, vis.get_aabb().size.z, vis.get_aabb().size.y) * vis.basis.get_scale().x
 	var b: RigidBody3D = c.body
-	var len: float = c.len
 	var top := CarModels.GROUND_Y + size.y - 0.05
-	var stripe := PS2.material(Color(0.1, 0.2, 0.55))
-	for sx in [-1.0, 1.0]:
-		var st := MeshInstance3D.new()
-		var bm := BoxMesh.new()
-		bm.size = Vector3(0.03, 0.14, len * 0.8)
-		st.mesh = bm
-		st.material_override = stripe
-		st.position = Vector3(sx * size.x * 0.5, CarModels.GROUND_Y + size.y * 0.42, 0)
-		st.visibility_range_end = SEE_RANGE
-		b.add_child(st)
-	var bar := Node3D.new()
-	bar.position = Vector3(0, top + 0.08, -len * 0.05)
-	b.add_child(bar)
-	var base := MeshInstance3D.new()
-	var bb := BoxMesh.new()
-	bb.size = Vector3(1.1, 0.08, 0.28)
-	base.mesh = bb
-	base.material_override = PS2.material(Color(0.15, 0.15, 0.17))
-	base.visibility_range_end = SEE_RANGE
-	bar.add_child(base)
-	var lamps := []
-	for k in 2:
-		var lm := MeshInstance3D.new()
-		var lb := BoxMesh.new()
-		lb.size = Vector3(0.48, 0.14, 0.24)
-		lm.mesh = lb
-		lm.position = Vector3((-0.27 if k == 0 else 0.27), 0.1, 0)
-		var m := StandardMaterial3D.new()
-		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		m.albedo_color = Color(0.35, 0.08, 0.08) if k == 0 else Color(0.08, 0.12, 0.4)
-		lm.material_override = m
-		lm.visibility_range_end = SEE_RANGE
-		bar.add_child(lm)
-		lamps.append(lm)
-	c.lights = lamps
 	var siren := AudioStreamPlayer3D.new()
-	siren.unit_size = 14.0
 	siren.pitch_scale = _rng.randf_range(0.97, 1.03)
 	siren.doppler_tracking = AudioStreamPlayer3D.DOPPLER_TRACKING_PHYSICS_STEP
-	siren.max_distance = 400.0
-	siren.volume_db = -3.0
+	# Loudness is set from distance each tick in _siren_fade(); the 3D player still pans and
+	# muffles it (high frequencies roll off with distance).
+	siren.attenuation_model = AudioStreamPlayer3D.ATTENUATION_DISABLED
+	siren.attenuation_filter_db = -18.0
+	siren.max_distance = SIREN_FAR
+	siren.volume_db = -80.0
 	siren.position.y = top
 	b.add_child(siren)
 	c.siren = siren
@@ -842,15 +866,16 @@ func _police_step(delta: float, pp: Vector2, pv: Vector3) -> void:
 	_cooldown = maxf(_cooldown - delta, 0.0)
 	if not _chase and _cooldown <= 0.0:
 		var trigger := rammed
-		if not trigger and kmh > SPEED_LIMIT and player.get("input_enabled") != false:
+		if not trigger and kmh > CHASE_SPEED_KMH and player.get("input_enabled") != false:
 			for c in _cars:
-				if c.cop and c.road >= 0 and not c.knocked and (c.pos as Vector2).distance_to(pp) < COP_SEE:
+				if c.cop and c.road >= 0 and not c.knocked and (c.pos as Vector2).distance_to(pp) < COP_NEAR and _sees_player(c, pp):
 					trigger = true
 					break
 		if trigger:
 			_chase = true
 			_lose_t = 0.0
 			_catch_t = 0.0
+			_last_known = pp
 			pursuit.emit("start")
 	if _chase:
 		# Bring in the nearest cops, up to MAX_CHASERS.
@@ -866,7 +891,16 @@ func _police_step(delta: float, pp: Vector2, pv: Vector3) -> void:
 				_start_chasing(free[k][1])
 				chasers += 1
 				nearest = minf(nearest, free[k][0])
-		_lose_t = _lose_t + delta if nearest > LOSE_DIST else 0.0
+		# Who can see you: close enough, with nothing in the way. Nobody for a while and you've lost them.
+		var seen := false
+		for c in _cars:
+			if c.chasing:
+				c.sees = _sees_player(c, pp)
+				if c.sees:
+					seen = true
+		if seen:
+			_last_known = pp
+		_lose_t = _lose_t + delta if (not seen or nearest > LOSE_DIST) else 0.0
 		_catch_t = _catch_t + delta if nearest < CATCH_DIST and kmh < 6.0 else 0.0
 		if _lose_t > LOSE_TIME or _catch_t > CATCH_TIME or chasers == 0:
 			var how := "caught" if _catch_t > CATCH_TIME else "escaped"
@@ -874,15 +908,43 @@ func _police_step(delta: float, pp: Vector2, pv: Vector3) -> void:
 			_cooldown = 10.0
 			for c in _cars:
 				if c.chasing:
-					_stop_chasing(c, pp)
+					_stop_chasing(c, pp, how == "caught")
 			pursuit.emit(how)
 	for c in _cars:
 		if c.chasing:
 			_chase_drive(c, delta, pp, pv)
+			_siren_fade(c, pp)
+
+
+## Can this patrol car pick the player out: within SIGHT, and no building or wall in between?
+func _sees_player(c: Dictionary, pp: Vector2) -> bool:
+	var d := (c.pos as Vector2).distance_to(pp)
+	if d > SIGHT:
+		return false
+	if d < 8.0:
+		return true
+	var b: RigidBody3D = c.body
+	var from := Vector3(c.pos.x, b.global_position.y + 1.3, c.pos.y)
+	var to := Vector3(pp.x, player.global_position.y + 0.8, pp.y)
+	var q := PhysicsRayQueryParameters3D.create(from, to)
+	q.collision_mask = 1          # the world: buildings, walls and landmarks
+	return get_world_3d().direct_space_state.intersect_ray(q).is_empty()
+
+
+## Fades a chaser's siren out with distance: full volume up close, a steep (cubic) falloff
+## so it thins out quickly, then silence at SIREN_FAR instead of a hard cut.
+func _siren_fade(c: Dictionary, pp: Vector2) -> void:
+	var d := (c.pos as Vector2).distance_to(pp)
+	var t := clampf((d - SIREN_NEAR) / (SIREN_FAR - SIREN_NEAR), 0.0, 1.0)
+	var amp := pow(1.0 - t, 3.0)
+	(c.siren as AudioStreamPlayer3D).volume_db = SIREN_DB + linear_to_db(maxf(amp, 0.0001))
 
 
 func _start_chasing(c: Dictionary) -> void:
 	c.chasing = true
+	c.grace = CHASE_GRACE
+	c.sees = false
+	c.leaving = false
 	c.chase_stuck = 0.0
 	c.back_t = 0.0
 	c.halt = 0.0
@@ -891,28 +953,133 @@ func _start_chasing(c: Dictionary) -> void:
 	var b: RigidBody3D = c.body
 	b.collision_mask = 1 | LAYER | PLAYER_LAYER        # walls, traffic and you
 	var sp: AudioStreamPlayer3D = c.siren
+	_siren_fade(c, _player_xz())
 	if _siren.stream:
 		sp.stream = _siren.stream
 		sp.play(_rng.randf() * 8.0)        # each car somewhere else in the cycle
 
 
-func _stop_chasing(c: Dictionary, pp: Vector2) -> void:
+func _stop_chasing(c: Dictionary, pp: Vector2, caught := false) -> void:
 	c.chasing = false
 	(c.siren as AudioStreamPlayer3D).stop()
 	(c.light as OmniLight3D).light_energy = 0.0
-	(c.lights[0] as MeshInstance3D).material_override.albedo_color = Color(0.35, 0.08, 0.08)
-	(c.lights[1] as MeshInstance3D).material_override.albedo_color = Color(0.08, 0.12, 0.4)
 	if (c.pos as Vector2).distance_to(pp) > 120.0:
 		_spawn(c)
 	else:
-		# Coast to a stop, then pick up the nearest road again as if after a bump.
-		c.knocked = true
-		c.knock_t = 0.0
-		c.wreck = 0.0
-		var b: RigidBody3D = c.body
-		b.linear_damp = 1.1
-		b.angular_damp = 2.2
+		# Pull up, sit a moment (longer if it just stopped you), then drive off: see _leave_drive.
+		c.leaving = true
+		c.leave_wait = 2.5 if caught else 0.6
+		c.leave_t = 0.0
+		c.back_t = 0.0
+		c.chase_stuck = 0.0
 		_nearest_road(c)
+
+
+## A cop that's done with you: wait, then steer out onto the nearest street, turned to face away
+## from the player (a proper U-turn if it has to, backing up when boxed in), and once it's lined
+## up in its lane hand it back to the ordinary traffic driving, which takes it off down the road.
+func _leave_drive(c: Dictionary, delta: float, pp: Vector2) -> void:
+	var b: RigidBody3D = c.body
+	c.pos = Vector2(b.global_position.x, b.global_position.z)
+	c.yaw = b.global_rotation.y
+	var f := Vector2(-sin(c.yaw), -cos(c.yaw))
+	var real_speed := Vector2(b.linear_velocity.x, b.linear_velocity.z).dot(f)
+	if c.leave_wait > 0.0:
+		c.leave_wait -= delta
+		b.linear_velocity = b.linear_velocity.lerp(Vector3.ZERO, 1.0 - exp(-3.0 * delta))
+		b.angular_velocity = Vector3.ZERO
+		c.speed = maxf(real_speed, 0.0)
+		if c.leave_wait <= 0.0:
+			_leave_pick_road(c, pp)
+			if c.road < 0:
+				return
+		return
+	c.leave_t += delta
+	# Where it is along its street, and how far off its lane.
+	var near := _project(c.road, c.pos)
+	var s_now: float = near[0]
+	var at: Array = _at(c.road, s_now)
+	var d: Vector2 = (at[1] as Vector2) * c.dir
+	var right := Vector2(-d.y, d.x)
+	var off := ((c.pos as Vector2) - (at[0] as Vector2)).dot(right)
+	var road_yaw := atan2(-d.x, -d.y)
+	var head_err := wrapf(road_yaw - float(c.yaw), -PI, PI)
+	if absf(head_err) < 0.3 and absf(off - float(c.lane_home)) < 1.2:
+		# Lined up: carry on as ordinary traffic from right here.
+		c.leaving = false
+		c.s = s_now
+		c.lane = off
+		c.lane_goal = c.lane_home
+		c.lane_v = 0.0
+		c.speed = clampf(real_speed, 0.0, float(c.target))
+		c.stuck = 0.0
+		c.halt = 0.0
+		c.cmd_v = b.linear_velocity
+		c.cmd_w = b.angular_velocity.y
+		_unknock(c)
+		return
+	if c.leave_t > 12.0:          # hopelessly boxed in: give up and go elsewhere
+		_spawn(c)
+		c.leaving = false
+		return
+	# Aim at a spot in its lane a little way down the street.
+	var aim_at: Array = _at(c.road, s_now + float(c.dir) * 9.0)
+	var ad: Vector2 = (aim_at[1] as Vector2) * c.dir
+	var aim: Vector2 = (aim_at[0] as Vector2) + Vector2(-ad.y, ad.x) * float(c.lane_home)
+	var to := aim - (c.pos as Vector2)
+	var err := wrapf(atan2(-to.x, -to.y) - float(c.yaw), -PI, PI)
+	var turn := clampf(err * 3.0, -CHASE_TURN, CHASE_TURN)
+	var want := 7.0 * clampf(1.0 - absf(err) / PI * 0.8, 0.35, 1.0)
+	if c.back_t > 0.0:
+		c.back_t -= delta
+		want = -4.0
+		turn = -turn
+	elif real_speed < 0.5:
+		c.chase_stuck += delta
+		if c.chase_stuck > 1.2:
+			c.chase_stuck = 0.0
+			c.back_t = 1.0
+	else:
+		c.chase_stuck = maxf(float(c.chase_stuck) - delta, 0.0)
+	c.speed = move_toward(float(c.speed), want, 6.0 * delta)
+	var cmd := Vector3(f.x, 0, f.y) * float(c.speed)
+	b.linear_velocity = b.linear_velocity.lerp(cmd, 1.0 - exp(-6.0 * delta))
+	b.angular_velocity = Vector3(0, turn * clampf(absf(real_speed) / 4.0, 0.4, 1.0) * (1.0 if want >= 0.0 else -1.0), 0)
+
+
+## Settle a leaving cop on the nearest street, driving away from the player (one-way streets
+## only one way), in its proper lane at that street's speed.
+func _leave_pick_road(c: Dictionary, pp: Vector2) -> void:
+	_nearest_road(c)
+	var near := _project(c.road, c.pos)
+	if near[1] > 25.0:
+		_spawn(c)
+		c.leaving = false
+		return
+	var dir := 1
+	if _oneway[c.road] == 0:
+		var t: Vector2 = _at(c.road, near[0])[1]
+		var away := (c.pos as Vector2) - pp
+		if away.length() < 3.0:            # right beside you: keep the way it's facing
+			away = Vector2(-sin(c.yaw), -cos(c.yaw))
+		dir = 1 if t.dot(away) >= 0.0 else -1
+	_set_road(c, c.road, near[0], dir)
+	c.back_t = 0.0
+	c.chase_stuck = 0.0
+
+
+## [distance along road ri of the point nearest p, how far p is from it].
+func _project(ri: int, p: Vector2) -> Array:
+	var pts := _pts[ri]
+	var best := INF
+	var best_s := 0.0
+	for k in pts.size() - 1:
+		var q := Geometry2D.get_closest_point_to_segment(p, pts[k], pts[k + 1])
+		var dd := q.distance_to(p)
+		if dd < best:
+			best = dd
+			best_s = _cum[ri][k] + pts[k].distance_to(q)
+	return [best_s, best]
 
 
 ## Point a car's road at whichever street is nearest it (after it went off chasing).
@@ -941,13 +1108,22 @@ func _chase_drive(c: Dictionary, delta: float, pp: Vector2, pv: Vector3) -> void
 	var f := Vector2(-sin(c.yaw), -cos(c.yaw))
 	var dist := (c.pos as Vector2).distance_to(pp)
 	var aim := pp + Vector2(pv.x, pv.z) * clampf(dist / 40.0, 0.0, 1.2)
+	if not c.sees:
+		# Lost sight of you: go to where you were last seen (and slow to a crawl on arrival).
+		aim = _last_known
 	var to := aim - (c.pos as Vector2)
 	var want_yaw := atan2(-to.x, -to.y)
 	var err := wrapf(want_yaw - float(c.yaw), -PI, PI)
 	var real_speed := Vector2(b.linear_velocity.x, b.linear_velocity.z).dot(f)
 	var turn := clampf(err * 3.0, -CHASE_TURN, CHASE_TURN)
 	var want := CHASE_SPEED * clampf(1.15 - absf(err) / PI * 1.4, 0.3, 1.0)
-	if dist < 18.0:
+	if float(c.get("grace", 0.0)) > 0.0:
+		c.grace = float(c.grace) - delta
+		want = 0.0
+		turn = 0.0
+	if not c.sees:
+		want = minf(want, maxf(to.length() * 0.5, 0.0))
+	elif dist < 18.0:
 		want = minf(want, Vector2(pv.x, pv.z).length() * (0.85 if dist < 8.0 else 1.0) + maxf(dist - 8.0, 0.0) * 0.6)   # don't plough through you
 	# Stuck against something: reverse out, wheels turned the other way.
 	if c.back_t > 0.0:
@@ -961,7 +1137,7 @@ func _chase_drive(c: Dictionary, delta: float, pp: Vector2, pv: Vector3) -> void
 			c.back_t = 1.1
 	else:
 		c.chase_stuck = maxf(float(c.chase_stuck) - delta, 0.0)
-	c.speed = move_toward(float(c.speed), want, (14.0 if want < float(c.speed) else 9.0) * delta)
+	c.speed = move_toward(float(c.speed), want, (14.0 if want < float(c.speed) else 6.0) * delta)
 	# Keep the momentum it really has after a hit (blend toward the command, don't snap).
 	var cmd := Vector3(f.x, 0, f.y) * float(c.speed)
 	b.linear_velocity = b.linear_velocity.lerp(cmd, 1.0 - exp(-6.0 * delta))
@@ -969,8 +1145,6 @@ func _chase_drive(c: Dictionary, delta: float, pp: Vector2, pv: Vector3) -> void
 	# Lights: red and blue flashing in turn.
 	var phase := fmod(_flash_t * 3.2, 1.0)
 	var red_on := phase < 0.5
-	(c.lights[0] as MeshInstance3D).material_override.albedo_color = Color(1.0, 0.12, 0.1) if red_on else Color(0.3, 0.05, 0.05)
-	(c.lights[1] as MeshInstance3D).material_override.albedo_color = Color(0.15, 0.3, 1.0) if not red_on else Color(0.05, 0.08, 0.3)
 	var light: OmniLight3D = c.light
 	light.light_color = Color(1.0, 0.15, 0.1) if red_on else Color(0.2, 0.35, 1.0)
 	light.light_energy = 2.5 if dist < 120.0 else 0.0

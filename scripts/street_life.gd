@@ -22,10 +22,11 @@
 extends Node3D
 
 const PS2 := preload("res://scripts/ps2.gd")
+const AnimalVoices := preload("res://scripts/animal_voices.gd")
 
-const PEOPLE := 120
-const DOGS := 22
-const CATS := 30
+const PEOPLE := 180
+const DOGS := 30
+const CATS := 40
 const START_NEAR := 12.0       # first fill starts right around the player...
 const SPAWN_NEAR := 90.0       # ...later ones out here...
 const SPAWN_FAR := 150.0
@@ -48,7 +49,7 @@ var _cats: Array[Dictionary] = []
 var _rng := RandomNumberGenerator.new()
 var _mats := {}
 var _boxes := {}
-var _sfx := {}                 # "bark0".."bark2" (+ "_2" double), "meow0".., "hiss": AudioStreamWAV
+var _sfx := {}                 # animal sounds, see animal_voices.gd: "bark" (per dog voice), "growl", "whine", "meow", "yowl", "hiss"
 var _sfx_task := -1
 var _filled := false
 var _custom := {"people": [], "dogs": [], "cats": []}
@@ -70,7 +71,7 @@ func _ready() -> void:
 	_rng.seed = 5150
 	_index()
 	_load_custom()
-	_sfx_task = WorkerThreadPool.add_task(func(): _sounds_ready.call_deferred(_build_sounds()))
+	_sfx_task = WorkerThreadPool.add_task(func(): _sounds_ready.call_deferred(AnimalVoices.build()))
 	for i in PEOPLE:
 		_people.append(_make_person())
 	for i in DOGS:
@@ -690,7 +691,7 @@ func _make_animal(kind: String) -> Dictionary:
 	return {"kind": kind, "node": node, "live": false, "pos": Vector2.ZERO, "home": Vector2.ZERO,
 			"target": Vector2.ZERO, "yaw": 0.0, "speed": 0.0, "state": "idle", "timer": 0.0,
 			"phase": 0.0, "legs": [], "body": null, "tail": null, "bark": bark, "next_bark": 0.0,
-			"cool": 0.0, "anim": null, "resting": false, "voice": _rng.randi() % 3, "hop": 0.0,
+			"cool": 0.0, "anim": null, "resting": false, "voice": _rng.randi() % 5, "hop": 0.0,
 			"hop_len": 0.3, "road_dir": Vector2.RIGHT, "road_w": 8.0, "crossing": false}
 
 
@@ -811,11 +812,17 @@ func _update_animal(a: Dictionary, delta: float, pp: Vector2, pv: Vector2, cars:
 		a.speed = 0.0
 		if not dog and (car[0] as Vector2).distance_to(pos) < 9.0 and _rng.randf() < 0.5:
 			_say(a, "hiss")
+		elif dog and _rng.randf() < 0.35:
+			_say(a, "whine")
+		elif not dog and _rng.randf() < 0.2:
+			_say(a, "yowl")
 	elif dog and a.state != "chase" and a.state != "flee" and a.cool <= 0.0 and car_speed > 4.0 and dist < 28.0 and _rng.randf() < 0.6:
 		a.state = "chase"
+		if _rng.randf() < 0.4:
+			_say(a, "growl")
 		a.timer = _rng.randf_range(4.0, 8.0)
 	elif not dog and dist < 25.0 and (a.state == "idle" or a.state == "walk") and _rng.randf() < 0.06 * delta:
-		_say(a, "meow%d" % (_rng.randi() % 4))
+		_say(a, "meow")
 	match a.state:
 		"chase":
 			# Run alongside the car (just off its flank), barking.
@@ -827,8 +834,8 @@ func _update_animal(a: Dictionary, delta: float, pp: Vector2, pv: Vector2, cars:
 			want_speed = minf(9.5, maxf(spot.distance_to(pos) * 2.0, 3.0))
 			a.next_bark -= delta
 			if a.next_bark <= 0.0:
-				_say(a, "bark%d%s" % [a.voice, "_2" if _rng.randf() < 0.35 else ""])
-				a.next_bark = _rng.randf_range(0.5, 1.2)
+				var said := _say(a, "bark")
+				a.next_bark = said + _rng.randf_range(0.25, 0.9)
 			if a.timer <= 0.0 or pos.distance_to(a.home) > 70.0:
 				a.state = "home"
 				a.cool = _rng.randf_range(8.0, 20.0)
@@ -1055,157 +1062,21 @@ func _instance_custom(parent: Node3D, kind: String, height: float) -> AnimationP
 	return ap
 
 
-## A few short barks: a falling, growly tone with a breathy edge, each a little different.
-func _say(a: Dictionary, sound: String) -> void:
+## One of the animal's sounds, a random take (barks from the dog's own voice), at a slightly
+## different pitch each time. Returns how long it runs (0 if it couldn't speak right now).
+func _say(a: Dictionary, sound: String) -> float:
 	var sp: AudioStreamPlayer3D = a.bark
-	if sp == null or not _sfx.has(sound) or (sp.playing and sound != "hiss"):
-		return
-	sp.stream = _sfx[sound]
+	if sp == null or not _sfx.has(sound):
+		return 0.0
+	if sp.playing and sound != "hiss" and sound != "yowl":
+		return 0.0
+	var set: Array = _sfx[sound]
+	if sound == "bark":
+		set = set[int(a.voice) % set.size()]
+	var wav: AudioStreamWAV = set[_rng.randi() % set.size()]
+	if not sp.has_meta("p0"):
+		sp.set_meta("p0", sp.pitch_scale)
+	sp.pitch_scale = float(sp.get_meta("p0")) * _rng.randf_range(0.94, 1.06)
+	sp.stream = wav
 	sp.play()
-
-
-## All the animal sounds, synthesised the way a voice works: a buzzy source (the vocal cords: a
-## sawtooth at the pitch, plus breath noise) through two resonant band-pass filters (the throat
-## and mouth formants), each with its own pitch and formant contour over time.
-##   Barks, three dogs: a deep "woof", a mid "ruff" and a small dog's "yap", each also doubled.
-##   Meows: a long plaintive "mi-aaa-ow", a short "mrrp?", a kitten's mew, a complaining "maow".
-##   Hiss: breathy noise, high-passed.
-static func _build_sounds() -> Dictionary:
-	var out := {}
-	var rng := RandomNumberGenerator.new()
-	rng.seed = 909
-	# [f0, duration, F1 start/peak/end, F2, roughness]
-	var dogs := [
-		[170.0, 0.24, Vector3(420, 650, 480), Vector3(1000, 1250, 1050), 0.35],
-		[290.0, 0.17, Vector3(600, 850, 650), Vector3(1350, 1650, 1400), 0.45],
-		[520.0, 0.11, Vector3(900, 1150, 950), Vector3(2000, 2400, 2100), 0.3],
-	]
-	for v in dogs.size():
-		var d: Array = dogs[v]
-		var one := _voice(func(x: float) -> float:
-				return float(d[0]) * (0.85 + 0.4 * sin(minf(x * 3.0, 1.0) * PI * 0.5) - 0.35 * x),
-			func(x: float) -> Vector2:
-				var f1: Vector3 = d[2]
-				var f2: Vector3 = d[3]
-				var k := minf(x * 3.0, 1.0)
-				var e := clampf((x - 0.33) / 0.67, 0.0, 1.0)
-				return Vector2(lerpf(lerpf(f1.x, f1.y, k), f1.z, e), lerpf(lerpf(f2.x, f2.y, k), f2.z, e)),
-			d[1], d[4], 0.006, 0.55, rng)
-		out["bark%d" % v] = _to_wav(one)
-		var two := one.duplicate()
-		two.append_array(PackedFloat32Array(range(int(0.11 * 22050)).map(func(_i): return 0.0)))
-		var second := _voice(func(x: float) -> float:
-				return float(d[0]) * 0.92 * (0.85 + 0.4 * sin(minf(x * 3.0, 1.0) * PI * 0.5) - 0.35 * x),
-			func(x: float) -> Vector2:
-				var f1: Vector3 = d[2]
-				var f2: Vector3 = d[3]
-				return Vector2(lerpf(f1.y, f1.z, x), lerpf(f2.y, f2.z, x)),
-			float(d[1]) * 0.85, d[4], 0.006, 0.55, rng)
-		two.append_array(second)
-		out["bark%d_2" % v] = _to_wav(two)
-	# Cat vowels: "i" (F1 350, F2 2400), "a" (900, 1500), "u/o" (450, 850).
-	var meows := [
-		[0.75, Vector3(520, 760, 430), [Vector2(350, 2400), Vector2(900, 1550), Vector2(450, 850)]],   # mi-aaa-ow
-		[0.28, Vector3(380, 420, 560), [Vector2(500, 1200), Vector2(800, 1500), Vector2(700, 1700)]],  # mrrp?
-		[0.45, Vector3(850, 1000, 780), [Vector2(450, 2600), Vector2(1000, 1900), Vector2(600, 1200)]], # kitten
-		[0.6, Vector3(430, 560, 380), [Vector2(600, 1600), Vector2(950, 1400), Vector2(500, 900)]],    # maow
-	]
-	for m in meows.size():
-		var e: Array = meows[m]
-		var pc: Vector3 = e[1]
-		var vow: Array = e[2]
-		var buf := _voice(func(x: float) -> float:
-				var p := lerpf(pc.x, pc.y, smoothstep(0.0, 0.35, x)) if x < 0.35 else lerpf(pc.y, pc.z, smoothstep(0.35, 1.0, x))
-				return p * (1.0 + 0.02 * sin(x * float(e[0]) * TAU * 6.0)),
-			func(x: float) -> Vector2:
-				if x < 0.4:
-					return (vow[0] as Vector2).lerp(vow[1], smoothstep(0.05, 0.4, x))
-				return (vow[1] as Vector2).lerp(vow[2], smoothstep(0.45, 1.0, x)),
-			e[0], 0.08, 0.04, 0.3, rng)
-		out["meow%d" % m] = _to_wav(buf)
-	# Hiss.
-	var n := int(0.6 * 22050)
-	var hs := PackedFloat32Array()
-	hs.resize(n)
-	var prev := 0.0
-	for i in n:
-		var x := float(i) / n
-		var raw := rng.randf_range(-1.0, 1.0)
-		var hp := raw - prev * 0.85
-		prev = raw
-		hs[i] = hp * 0.45 * minf(x / 0.04, 1.0) * pow(1.0 - x, 1.2)
-	out["hiss"] = _to_wav(hs)
-	return out
-
-
-## One voiced sound: pitch(x) and formants(x) over x = 0..1 of `dur` s; `rough` adds breath and
-## pitch jitter (a bark is rough, a meow smooth); `attack` s; `breath` is the share of noise.
-static func _voice(pitch: Callable, formants: Callable, dur: float, rough: float, attack: float, breath: float, rng: RandomNumberGenerator) -> PackedFloat32Array:
-	var rate := 22050.0
-	var n := int(dur * rate)
-	var out := PackedFloat32Array()
-	out.resize(n)
-	# Source: a sawtooth at the pitch (jittered for roughness) plus breath noise.
-	var ph := 0.0
-	var f := 100.0
-	var jitter := 0.0
-	for i in n:
-		var x := float(i) / n
-		if i % 8 == 0:
-			if i % 64 == 0:
-				jitter = rng.randf_range(-1.0, 1.0) * rough * 0.08
-			f = float(pitch.call(x)) * (1.0 + jitter)
-		ph = fmod(ph + f / rate, 1.0)
-		out[i] = (2.0 * ph - 1.0) * (1.0 - breath * 0.5) + rng.randf_range(-1.0, 1.0) * breath * (0.4 + rough)
-	# Formant filtering in a second pass (fixed-step coefficients every 32 samples).
-	var res := PackedFloat32Array()
-	res.resize(n)
-	for k in 2:
-		var x1 := 0.0
-		var x2 := 0.0
-		var y1 := 0.0
-		var y2 := 0.0
-		var b0 := 0.0
-		var a0 := 1.0
-		var a1 := 0.0
-		var a2 := 0.0
-		var q := 4.5 if k == 0 else 6.0
-		var gain := 1.0 if k == 0 else 0.6
-		for i in n:
-			if i % 32 == 0:
-				var fmk: Vector2 = formants.call(float(i) / n)
-				var w0 := TAU * minf(fmk[k], rate * 0.45) / rate
-				var al := sin(w0) / (2.0 * q)
-				b0 = al
-				a0 = 1.0 + al
-				a1 = -2.0 * cos(w0)
-				a2 = 1.0 - al
-			var xin := out[i]
-			var y := (b0 * xin - b0 * x2 - a1 * y1 - a2 * y2) / a0
-			x2 = x1
-			x1 = xin
-			y2 = y1
-			y1 = y
-			res[i] += y * gain
-	# Envelope, a touch of the raw source for buzz, and normalise.
-	var peak := 0.001
-	for i in n:
-		var x := float(i) / n
-		var env := minf(x * dur / attack, 1.0) * (1.0 - smoothstep(0.6, 1.0, x))
-		res[i] = (res[i] * 2.5 + out[i] * 0.06) * env
-		peak = maxf(peak, absf(res[i]))
-	for i in n:
-		res[i] = tanh(res[i] / peak * 1.3) * 0.8
-	return res
-
-
-static func _to_wav(buf: PackedFloat32Array) -> AudioStreamWAV:
-	var data := PackedByteArray()
-	data.resize(buf.size() * 2)
-	for i in buf.size():
-		data.encode_s16(i * 2, int(clampf(buf[i], -1.0, 1.0) * 32000.0))
-	var wav := AudioStreamWAV.new()
-	wav.format = AudioStreamWAV.FORMAT_16_BITS
-	wav.mix_rate = 22050
-	wav.data = data
-	return wav
+	return wav.get_length()
