@@ -20,20 +20,33 @@ shader.
 
 ## Features
 
+- **Real Giza, plus a squeezed-up Cairo**: the streets and buildings of Giza from OpenStreetMap,
+  with Egyptian and Arabic building styles (Khedivial facades, mashrabiya, ablaq stripes, Nubian
+  colours, minarets and domes). On the east side, a played-up Cairo: the Nile winding past
+  Gezira island and the Cairo Tower, stone quays, bridges where the roads cross (Qasr al-Nil with
+  its four bronze lions), feluccas on the water and the Nahdet Masr statue.
+- **7 landmarks to discover**, each with a drone-shot reveal the first time you find it.
 - **Arcade drifting**: kick the back out with the handbrake or with full steer and throttle,
   then steer to hold the angle you want. Points build up with angle × speed and are banked
-  when the drift ends.
-- **11 landmarks to discover**, each with a drone-shot reveal the first time you find it.
+  when the drift ends. Quick, responsive steering for snaking through traffic.
+- **Congested traffic** that spreads out evenly and clears its own jams: drivers honk when you
+  block them (each horn its own note and rhythm), honk back when you honk, and reckless ones
+  speed and cut you off. Hit a car and it gets knocked about for real.
+- **Police**: speed past a white patrol car (or ram one) and its lights and siren come on. More
+  join the chase. Get far enough away to lose them, or stop and get caught.
+- **Street life**: PS2-style Egyptians in galabeyas, thobes, shemaghs, turbans, abayas and hijabs
+  walk the pavements and cross the road through traffic. Street dogs chase your car barking, and
+  cats meow and hiss. Anything in a car's path jumps and runs for it.
+- **Wildlife**: tourist camels by the pyramids, a camel train crossing the plateau, black kites
+  overhead, pigeon flocks over the rooftops, pigeons on the ground that burst up as you pass,
+  and egrets on the Nile quays.
+- Palm groves that sway in the wind and desert scrub.
 - **Rocket boosters** for short flights, on a fuel tank that recharges on the ground.
 - **Chase and in-car cameras**: in the cockpit, desert dust builds up on every window as
-  you drive (fast when you drift) and pond water splashes the windshield; press **X** to
-  wipe. Plus an animated steering wheel, hands on the horn, gauges and prayer beads.
-- **14 cars**, each with LED underglow in its own paint colour.
+  you drive (faster when you drift); press **X** to wipe. Plus an animated steering wheel,
+  hands on the horn and gauges.
 - **Car stereo** that plays the bundled tracks or your own music, crossfading between songs.
   Even the horn retunes itself to the key of the song that's playing.
-- Wildlife (camels, oryx, foxes, lizards, falcons), loose rubble you can knock around, and
-  water that splashes when you drive into the oasis.
-- Car body roll that lets you ride on two wheels through hard turns.
 
 ## Running the game
 

@@ -1,7 +1,0 @@
-Godot Engine v4.7.2.stable.official.ed1daf0bf - https://godotengine.org
-Metal 4.0 - Forward+ - Using Device #0: Apple - Apple M5 (Apple9)
-
-desert plants: 67150
-all on: phys ms 7.13428999999999
-life off: phys ms 6.97563000000001
-traffic+life off: phys ms 4.94797999999997

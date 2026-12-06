@@ -47,6 +47,7 @@ const KEYS := {
 	"13 - Rich Girl - Desert Mashup.mp3": [10, 4, 3],     # A# major
 	"14 - A Whole New World (Arabic Cover).mp3": [11, 4, -1],  # B major
 	"15 - Amr Diab - Kan Tayeb.mp3": [9, 4, -2],          # A major
+	"16 - Kinna Ana Ou Inti.mp3": [11, 3, 12],            # B minor, +12c
 }
 const TRIMS := {
 	"01 - Amr Diab - Khalik Maaya ｜ عمرو دياب - خليك معايا.mp3": [0.0, 229.88],
@@ -60,6 +61,7 @@ const TRIMS := {
 	"11 - Jorge Ben Jor - Take It Easy My Brother Charles.mp3": [0.22, 154.75],
 	"12 - Genie In a Bottle.mp3": [0.97, 217.37],
 	"15 - Amr Diab - Kan Tayeb.mp3": [0.59, 317.91],
+	"16 - Kinna Ana Ou Inti.mp3": [1.01, 210.95],
 	"02 - nancy ajram freestyle.mp3": [0.0, 98.84],
 	"03 - Bad Girls.mp3": [0.0, 227.38],
 	"13 - Rich Girl - Desert Mashup.mp3": [0.0, 141.60],

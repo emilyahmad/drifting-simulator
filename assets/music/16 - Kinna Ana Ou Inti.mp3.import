@@ -1,0 +1,19 @@
+[remap]
+
+importer="mp3"
+type="AudioStreamMP3"
+uid="uid://d02a20vohikrv"
+path="res://.godot/imported/16 - Kinna Ana Ou Inti.mp3-76fe2cc57befade3e4f1246785268488.mp3str"
+
+[deps]
+
+source_file="res://assets/music/16 - Kinna Ana Ou Inti.mp3"
+dest_files=["res://.godot/imported/16 - Kinna Ana Ou Inti.mp3-76fe2cc57befade3e4f1246785268488.mp3str"]
+
+[params]
+
+loop=false
+loop_offset=0
+bpm=0
+beat_count=0
+bar_beats=4

@@ -8,6 +8,7 @@ const Car := preload("res://scripts/car.gd")
 const CarModels := preload("res://scripts/car_models.gd")
 const CityTraffic := preload("res://scripts/city_traffic.gd")
 const StreetLife := preload("res://scripts/street_life.gd")
+const Wildlife := preload("res://scripts/wildlife.gd")
 const DriftFx := preload("res://scripts/drift_fx.gd")
 const SplashFx := preload("res://scripts/splash_fx.gd")
 const ChaseCam := preload("res://scripts/chase_camera.gd")
@@ -94,6 +95,11 @@ func _ready() -> void:
 	life.player = car
 	life.traffic = traffic
 	add_child(life)
+	var wildlife := Wildlife.new()
+	wildlife.map = terrain
+	wildlife.player = car
+	wildlife.traffic = traffic
+	add_child(wildlife)
 	var backdrop := EgyptBackdrop.new()
 	backdrop.follow = car
 	add_child(backdrop)

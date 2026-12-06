@@ -10,6 +10,7 @@ extends Node3D
 const PS2 := preload("res://scripts/ps2.gd")
 const DATA := "res://data/giza_map.json"
 const StreetDressing := preload("res://scripts/street_dressing.gd")
+const Cairo := preload("res://scripts/cairo.gd")
 
 const ROAD_Y := 0.05
 const GROUND_TOP := 0.04       # collision surface: a hair under the asphalt, invisible but flicker-free
@@ -34,6 +35,23 @@ var _road_tiles := {}
 var _pave_tiles := {}
 var _rng := RandomNumberGenerator.new()
 
+# --- The Nile ------------------------------------------------------------------------------
+# Not where the real one is (that's 8 km east): a squeezed-up, played-up Cairo is brought in on
+# the east side of the map - the river winding north-south, Gezira island in the middle of it
+# with the Cairo Tower, the real roads that cross it turned into bridges (Qasr al-Nil, with its
+# lions, among them), stone quays along the banks and the Nahdet Masr statue on the west bank.
+const NILE_X := 1050.0
+const NILE_W := 230.0
+const WATER_Y := -1.3
+const ISLAND_Z := Vector2(-400.0, 420.0)
+const ISLAND_W := 78.0         # half-width at its widest
+const BRIDGE_MIN_W := 7.5      # roads at least this wide that cross the river become bridges
+var bridges: Array = []        # bridge spans over the water: [a: Vector2, b: Vector2, half width, road index]
+var qasr_al_nil := -1          # the road whose bridge gets the lions
+var cairo_spots := {}          # "tower", "lions": [[pos, dir], ...], "statue": Vector2
+var _bridge_grid := {}         # 16 m cell -> bridge spans near it
+var _seg_grid := {}            # 32 m cell -> [a, b, half width] road segments (for clearances)
+
 
 func height_at(_x: float, _z: float) -> float:
 	return 0.0
@@ -57,6 +75,9 @@ func _ready() -> void:
 	_pyramid(landmarks[1].pos, 215.0, 136.0, 0.0)
 	_pyramid(landmarks[2].pos, 103.0, 65.0, 0.0)
 	_sphinx(landmarks[3].pos)
+	var cairo := Cairo.new()
+	cairo.map = self
+	add_child(cairo)
 
 
 func _load() -> void:
@@ -75,6 +96,216 @@ func _load() -> void:
 	for lm in d["landmarks"]:
 		landmarks.append({"id": lm["id"], "name": lm["name"], "ar": lm["ar"],
 				"pos": Vector2(lm["x"], lm["z"]), "r": lm["r"]})
+	_river_roads()
+	_cairo_spots()
+
+
+## Roads meet the river: the wide ones that cross it become bridges (kept whole, their spans over
+## the water noted); every other road stops at the quay.
+func _river_roads() -> void:
+	var kept := []
+	for ri in _roads.size():
+		var r: Dictionary = _roads[ri]
+		var pts: Array = r["p"]
+		var west := false
+		var east := false
+		for q in pts:
+			var off: float = q[0] - nile_x(q[1])
+			west = west or off < -NILE_W * 0.5
+			east = east or off > NILE_W * 0.5
+		if west and east and float(r["w"]) >= BRIDGE_MIN_W:
+			var idx := kept.size()
+			kept.append(r)
+			for i in range(1, pts.size()):
+				var a := Vector2(pts[i - 1][0], pts[i - 1][1])
+				var b := Vector2(pts[i][0], pts[i][1])
+				var n := maxi(1, ceili(a.distance_to(b) / 4.0))
+				for k in n:
+					var pa := a.lerp(b, float(k) / n)
+					var pb := a.lerp(b, float(k + 1) / n)
+					# (Starting a few metres back on land, so the railings overlap the quay walls.)
+					if in_water(pa.lerp(pb, 0.5), 3.0):
+						bridges.append([pa, pb, float(r["w"]) * 0.5, idx])
+			continue
+		# Cut the road where it runs into the water (checked every 4 m, so a segment hopping from
+		# a bank to the island is caught too); keep the pieces on land.
+		var cur: Array = []
+		if not in_water(Vector2(pts[0][0], pts[0][1])):
+			cur.append([pts[0][0], pts[0][1]])
+		for i in range(1, pts.size()):
+			var a := Vector2(pts[i - 1][0], pts[i - 1][1])
+			var b := Vector2(pts[i][0], pts[i][1])
+			var n := maxi(1, ceili(a.distance_to(b) / 4.0))
+			var prev := a
+			for k in range(1, n + 1):
+				var p := a.lerp(b, float(k) / n)
+				if in_water(prev) != in_water(p):
+					var lo := 0.0
+					var hi := 1.0
+					for it in 10:
+						var m := (lo + hi) * 0.5
+						if in_water(prev.lerp(p, m)) == in_water(prev):
+							lo = m
+						else:
+							hi = m
+					var edge := prev.lerp(p, lo if not in_water(prev) else hi)
+					if in_water(p):
+						cur.append([edge.x, edge.y])
+						_keep_piece(kept, r, cur)
+						cur = []
+					else:
+						cur = [[edge.x, edge.y]]
+				prev = p
+			if not in_water(b):
+				cur.append([b.x, b.y])
+		_keep_piece(kept, r, cur)
+	_roads = kept
+	for br in bridges:
+		var lo: Vector2 = (br[0] as Vector2).min(br[1]) - Vector2.ONE * (float(br[2]) + 2.0)
+		var hi: Vector2 = (br[0] as Vector2).max(br[1]) + Vector2.ONE * (float(br[2]) + 2.0)
+		for cx in range(floori(lo.x / 16.0), floori(hi.x / 16.0) + 1):
+			for cz in range(floori(lo.y / 16.0), floori(hi.y / 16.0) + 1):
+				var k := Vector2i(cx, cz)
+				if not _bridge_grid.has(k):
+					_bridge_grid[k] = []
+				_bridge_grid[k].append(br)
+
+
+## Is p on a bridge deck (within `margin` of its edge)?
+func on_bridge(p: Vector2, margin := 0.6) -> bool:
+	var cell = _bridge_grid.get(Vector2i(floori(p.x / 16.0), floori(p.y / 16.0)))
+	if cell == null:
+		return false
+	for br in cell:
+		if p.distance_to(Geometry2D.get_closest_point_to_segment(p, br[0], br[1])) < float(br[2]) + margin:
+			return true
+	return false
+
+
+func _keep_piece(kept: Array, r: Dictionary, pts: Array) -> void:
+	if pts.size() < 2:
+		return
+	var l := 0.0
+	for i in range(1, pts.size()):
+		l += Vector2(pts[i][0], pts[i][1]).distance_to(Vector2(pts[i - 1][0], pts[i - 1][1]))
+	if l < 6.0:
+		return
+	var piece := r.duplicate()
+	piece["p"] = pts
+	kept.append(piece)
+
+
+## How far p is from the nearest road edge (up to 40 m).
+func _road_clearance(p: Vector2) -> float:
+	if _seg_grid.is_empty():
+		for r in _roads:
+			var pts: Array = r["p"]
+			var hw: float = r["w"] * 0.5
+			for i in range(1, pts.size()):
+				var a := Vector2(pts[i - 1][0], pts[i - 1][1])
+				var b := Vector2(pts[i][0], pts[i][1])
+				var lo := a.min(b)
+				var hi := a.max(b)
+				for cx in range(floori(lo.x / 32.0), floori(hi.x / 32.0) + 1):
+					for cz in range(floori(lo.y / 32.0), floori(hi.y / 32.0) + 1):
+						var k := Vector2i(cx, cz)
+						if not _seg_grid.has(k):
+							_seg_grid[k] = []
+						_seg_grid[k].append([a, b, hw])
+	var best := 40.0
+	var c := Vector2i(floori(p.x / 32.0), floori(p.y / 32.0))
+	for dx in range(-2, 3):
+		for dz in range(-2, 3):
+			for sg in _seg_grid.get(Vector2i(c.x + dx, c.y + dz), []):
+				best = minf(best, p.distance_to(Geometry2D.get_closest_point_to_segment(p, sg[0], sg[1])) - float(sg[2]))
+	return best
+
+
+## Where the Cairo set pieces stand, and their landmark entries.
+func _cairo_spots() -> void:
+	# The bridges that reach the island, south to north: the first is Qasr al-Nil.
+	var island_roads := {}
+	for br in bridges:
+		var m: Vector2 = (br[0] as Vector2).lerp(br[1], 0.5)
+		if m.y > ISLAND_Z.x and m.y < ISLAND_Z.y:
+			island_roads[br[3]] = minf(island_roads.get(br[3], INF), m.y)
+	var order := island_roads.keys()
+	order.sort_custom(func(x, y): return island_roads[x] < island_roads[y])
+	qasr_al_nil = order[0] if not order.is_empty() else -1
+	# Lions: where Qasr al-Nil (and its twin carriageway, if it has one) leaves the east bank and
+	# lands on the island, on the outer side of the road.
+	var lions := []
+	var span_roads: Array = order.slice(0, 2) if order.size() > 1 and absf(island_roads[order[1]] - island_roads[order[0]]) < 60.0 else order.slice(0, 1)
+	var centre_z := 0.0
+	for ri in span_roads:
+		centre_z += island_roads[ri] / span_roads.size()
+	for ri in span_roads:
+		var pts: Array = _roads[ri]["p"]
+		var hw: float = _roads[ri]["w"] * 0.5
+		for i in range(1, pts.size()):
+			var a := Vector2(pts[i - 1][0], pts[i - 1][1])
+			var b := Vector2(pts[i][0], pts[i][1])
+			for k in 2:
+				# k 0: east quay; k 1: the island's east shore.
+				var edge := func(q: Vector2) -> float:
+					var dx := q.x - nile_x(q.y)
+					return dx - NILE_W * 0.5 if k == 0 else dx - island_half(q.y)
+				var ea: float = edge.call(a)
+				var eb: float = edge.call(b)
+				if ea * eb >= 0.0:
+					continue
+				var at := a.lerp(b, ea / (ea - eb))
+				var d := (b - a).normalized()
+				var side := Vector2(-d.y, d.x)
+				if side.y * (at.y - centre_z) < 0.0:
+					side = -side
+				if span_roads.size() == 1:
+					lions.append([at + side * (hw + 2.6), d * (1.0 if k == 0 else -1.0)])
+					lions.append([at - side * (hw + 2.6), d * (1.0 if k == 0 else -1.0)])
+				else:
+					lions.append([at + side * (hw + 2.6), d * (1.0 if k == 0 else -1.0)])
+	cairo_spots["lions"] = lions
+	if not lions.is_empty():
+		var c := Vector2.ZERO
+		for l in lions:
+			c += l[0]
+		landmarks.append({"id": "qasr_al_nil", "name": "QASR AL-NIL BRIDGE", "ar": "كوبري قصر النيل",
+				"pos": c / lions.size(), "r": 45.0})
+	# The tower: the clearest spot on the middle of the island.
+	var best := Vector2(nile_x(10.0), 10.0)
+	var best_c := -INF
+	for zi in 9:
+		for xi in 5:
+			var z := -80.0 + zi * 20.0
+			var p := Vector2(nile_x(z) + (xi - 2) * 12.0, z)
+			if absf(p.x - nile_x(z)) > island_half(z) - 20.0:
+				continue
+			var cl := _road_clearance(p)
+			if cl > best_c:
+				best_c = cl
+				best = p
+	cairo_spots["tower"] = best
+	landmarks.append({"id": "cairo_tower", "name": "CAIRO TOWER", "ar": "برج القاهرة", "pos": best, "r": 55.0})
+	# Nahdet Masr on the west bank, off the west end of the second island bridge.
+	var anchor := Vector2(nile_x(150.0) - NILE_W * 0.5, 150.0)
+	var spot := anchor + Vector2(-50.0, 0.0)
+	var spot_c := -INF
+	for k in 40:
+		var ang := TAU * k / 40.0
+		for rr in [30.0, 55.0, 80.0]:
+			var p: Vector2 = anchor + Vector2(-rr * 0.8 - 15.0, 0.0) + Vector2(cos(ang), sin(ang)) * rr * 0.4
+			if in_water(p) or p.x > nile_x(p.y) - NILE_W * 0.5 - 15.0:
+				continue
+			var cl := _road_clearance(p)
+			if cl > spot_c:
+				spot_c = cl
+				spot = p
+			if cl > 16.0:
+				break
+		if spot_c > 16.0:
+			break
+	cairo_spots["statue"] = spot
+	landmarks.append({"id": "nahdet_masr", "name": "NAHDET MASR", "ar": "تمثال نهضة مصر", "pos": spot, "r": 35.0})
 
 
 ## The road centrelines ({"w", "p", "o"}), for the street dressing and the traffic.
@@ -82,8 +313,29 @@ func get_roads() -> Array:
 	return _roads
 
 
-## True if a building stands on p (to the nearest 4 m cell).
+## River centreline x at z.
+func nile_x(z: float) -> float:
+	return NILE_X + 90.0 * sin(z / 700.0) + 40.0 * sin(z / 260.0 + 1.0)
+
+
+## Half-width of Gezira island at z (0 off its ends): a long lens in the middle of the river.
+func island_half(z: float) -> float:
+	var mid := (ISLAND_Z.x + ISLAND_Z.y) * 0.5
+	var u := (z - mid) / ((ISLAND_Z.y - ISLAND_Z.x) * 0.5)
+	if absf(u) >= 1.0:
+		return 0.0
+	return ISLAND_W * pow(1.0 - u * u, 0.6)
+
+
+func in_water(p: Vector2, margin := 0.0) -> bool:
+	var dx := absf(p.x - nile_x(p.y))
+	return dx < NILE_W * 0.5 + margin and dx >= island_half(p.y) - margin
+
+
+## True if a building stands on p (to the nearest 4 m cell), or it's in the river.
 func is_occupied(p: Vector2) -> bool:
+	if in_water(p):
+		return true
 	var i := floori((p.x + half) / _occ_cell)
 	var j := floori((p.y + half) / _occ_cell)
 	if i < 0 or j < 0 or i >= _occ_n or j >= _occ_n:
@@ -95,12 +347,30 @@ func is_occupied(p: Vector2) -> bool:
 # --- Ground ------------------------------------------------------------------------
 
 func _ground() -> void:
-	var size := half * 2.0 + 6000.0     # runs on past the playable square, swallowed by fog
-	var pm := PlaneMesh.new()
-	pm.size = Vector2(size, size)
+	# Runs on past the playable square, swallowed by fog; the Nile's channel is left out of it
+	# (the water sits lower, behind the quay walls).
+	var far := half + 3000.0
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var quad := func(x0a: float, x1a: float, za: float, x0b: float, x1b: float, zb: float) -> void:
+		for v in [Vector2(x0a, za), Vector2(x1a, za), Vector2(x1b, zb), Vector2(x0a, za), Vector2(x1b, zb), Vector2(x0b, zb)]:
+			st.set_normal(Vector3.UP)
+			st.set_uv(v / 24.0)
+			st.add_vertex(Vector3(v.x, 0, v.y))
+	var step := 20.0
+	var z := -far
+	while z < far:
+		var z2 := minf(z + step, far)
+		var la := nile_x(z) - NILE_W * 0.5
+		var lb := nile_x(z2) - NILE_W * 0.5
+		var ra := nile_x(z) + NILE_W * 0.5
+		var rb := nile_x(z2) + NILE_W * 0.5
+		quad.call(-far, la, z, -far, lb, z2)
+		quad.call(ra, far, z, rb, far, z2)
+		z = z2
 	var mi := MeshInstance3D.new()
-	mi.mesh = pm
-	mi.material_override = PS2.ground_material(Color(0.93, 0.8, 0.58), PS2.sand_texture(), false, size / 24.0, 0.6)
+	mi.mesh = st.commit()
+	mi.material_override = PS2.ground_material(Color(0.93, 0.8, 0.58), PS2.sand_texture(), false, 1.0, 0.6)
 	add_child(mi)
 	var body := StaticBody3D.new()
 	add_child(body)
@@ -132,6 +402,10 @@ func _build_roads() -> void:
 		var tiles: Dictionary = pair[0]
 		for key in tiles:
 			var verts: PackedVector3Array = Marshalls.base64_to_raw(tiles[key][0]).to_vector3_array()
+			var idx: PackedInt32Array = Marshalls.base64_to_raw(tiles[key][1]).to_int32_array()
+			idx = _cull_water(verts, idx)
+			if idx.is_empty():
+				continue
 			var normals := PackedVector3Array()
 			normals.resize(verts.size())
 			normals.fill(Vector3.UP)
@@ -139,7 +413,7 @@ func _build_roads() -> void:
 			arrays.resize(Mesh.ARRAY_MAX)
 			arrays[Mesh.ARRAY_VERTEX] = verts
 			arrays[Mesh.ARRAY_NORMAL] = normals
-			arrays[Mesh.ARRAY_INDEX] = Marshalls.base64_to_raw(tiles[key][1]).to_int32_array()
+			arrays[Mesh.ARRAY_INDEX] = idx
 			var mesh := ArrayMesh.new()
 			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 			var mi := MeshInstance3D.new()
@@ -151,6 +425,29 @@ func _build_roads() -> void:
 			add_child(mi)
 	_road_tiles.clear()
 	_pave_tiles.clear()
+
+
+## Drop the road triangles over the water, except the bridges' decks.
+func _cull_water(verts: PackedVector3Array, idx: PackedInt32Array) -> PackedInt32Array:
+	var lo := INF
+	var hi := -INF
+	for v in verts:
+		lo = minf(lo, v.x)
+		hi = maxf(hi, v.x)
+	if hi < NILE_X - NILE_W * 0.5 - 140.0 or lo > NILE_X + NILE_W * 0.5 + 140.0:
+		return idx
+	var out := PackedInt32Array()
+	for t in range(0, idx.size(), 3):
+		var c := (verts[idx[t]] + verts[idx[t + 1]] + verts[idx[t + 2]]) / 3.0
+		var p := Vector2(c.x, c.z)
+		var keep := not in_water(p)
+		if not keep:
+			keep = on_bridge(p)
+		if keep:
+			out.append(idx[t])
+			out.append(idx[t + 1])
+			out.append(idx[t + 2])
+	return out
 
 
 # --- Palms along the main roads ------------------------------------------------------------
@@ -481,6 +778,15 @@ func _palm_variants() -> Array:
 	return out
 
 
+func _clear_for_cairo(c: Vector2) -> bool:
+	if cairo_spots.has("statue") and c.distance_to(cairo_spots["statue"]) < 32.0:
+		return true
+	for l in cairo_spots.get("lions", []):
+		if c.distance_to(l[0]) < 12.0:
+			return true
+	return false
+
+
 func _near_landmark(c: Vector2, margin: float) -> bool:
 	for lm in landmarks:
 		if c.distance_to(lm["pos"]) < lm["r"] + margin:
@@ -797,6 +1103,8 @@ func _build_buildings() -> void:
 			poly[i] = Vector2(flat[i * 2], flat[i * 2 + 1])
 			centre += poly[i]
 		centre /= n_pts
+		if absf(centre.x - nile_x(centre.y)) < NILE_W * 0.5 + 8.0 or _clear_for_cairo(centre):
+			continue
 		for i in n_pts:
 			area2 += poly[i].cross(poly[(i + 1) % n_pts])
 		var ccw := area2 > 0.0

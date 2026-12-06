@@ -1,0 +1,225 @@
+diff --git a/scripts/street_life.gd b/scripts/street_life.gd
+index 8f2ece0..7749165 100644
+--- a/scripts/street_life.gd
++++ b/scripts/street_life.gd
+@@ -126,11 +126,26 @@ func _random_seg() -> Array:
+ 	return []
+ 
+ 
+-## How far from the centreline someone walks: the pavement on the main roads, the very edge of
+-## the carriageway on side streets (no pavement there).
++## How far from the centreline someone walks: the pavement on the main roads, just off the
++## asphalt on side streets (no pavement there). Nobody walks along in the carriageway.
+ func _walk_off(ri: int) -> float:
+ 	var w: float = roads[ri]["w"]
+-	return w * 0.5 + 1.3 if w >= 8.5 else w * 0.5 - 0.3
++	return w * 0.5 + 1.3 if w >= 8.5 else w * 0.5 + 0.4
++
++
++## Their spot on one side of the street at `t` along the segment: the walking line, or on a side
++## street walled in right up to the asphalt, squeezed against its very edge.
++func _kerb_spot(p: Dictionary, t: float, side: float) -> Vector2:
++	var a: Vector2 = p.a
++	var b: Vector2 = p.b
++	var d := (b - a).normalized()
++	var n := Vector2(-d.y, d.x) * side
++	var base := a.lerp(b, t)
++	var spot := base + n * _walk_off(p.road)
++	var w: float = roads[p.road]["w"]
++	if w < 8.5 and blocked.call(spot):
++		spot = base + n * (w * 0.5 - 0.15)
++	return spot
+ 
+ 
+ # --- People ----------------------------------------------------------------------------------
+@@ -143,7 +158,8 @@ func _make_person() -> Dictionary:
+ 			"speed": 0.0, "walk": 1.3, "pause": 0.0, "dodge": 0.0, "dodge_dir": 0.0, "phase": 0.0,
+ 			"pos": Vector2.ZERO, "yaw": 0.0, "legs": [], "arms": [], "anim": null,
+ 			"state": "path", "goal": Vector2.ZERO, "timer": 0.0, "startle": 0.0, "look": Vector2.ZERO,
+-			"run": 5.0, "body": null, "man": true}
++			"run": 5.0, "body": null, "man": true,
++			"from": Vector2.ZERO, "to_t": 0.0, "to_side": 1.0, "next_cross": 0.0}
+ 	return p
+ 
+ 
+@@ -432,6 +448,7 @@ func _spawn_person(p: Dictionary) -> void:
+ 	p.phase = _rng.randf() * TAU
+ 	p.state = "path"
+ 	p.startle = 0.0
++	p.next_cross = _rng.randf_range(3.0, 40.0)
+ 	var spot := _person_spot(p)
+ 	if blocked.call(spot) or (_filled and spot.distance_to(_player_xz()) < SPAWN_NEAR * 0.8):
+ 		p.road = -1
+@@ -439,14 +456,75 @@ func _spawn_person(p: Dictionary) -> void:
+ 		return
+ 	p.pos = spot
+ 	(p.node as Node3D).visible = true
++	# A few are already partway over the road when they turn up.
++	if _rng.randf() < 0.1 and _plan_crossing(p):
++		p.from = spot
++		p.pos = spot.lerp(p.goal, _rng.randf_range(0.15, 0.75))
++		p.state = "cross"
+ 
+ 
+ func _person_spot(p: Dictionary) -> Vector2:
+ 	var a: Vector2 = p.a
+ 	var b: Vector2 = p.b
+ 	var d := (b - a).normalized()
+-	var off: float = _walk_off(p.road) * p.side + p.dodge
+-	return a.lerp(b, p.t) + Vector2(-d.y, d.x) * off
++	return _kerb_spot(p, p.t, p.side) + Vector2(-d.y, d.x) * p.dodge
++
++
++## Where to cross to: the far side, straight over or on a diagonal up or down the street. Sets
++## to_t / to_side / goal; false if there's nowhere to stand over there.
++func _plan_crossing(p: Dictionary) -> bool:
++	var seg_len := maxf((p.a as Vector2).distance_to(p.b), 0.1)
++	var w: float = roads[p.road]["w"]
++	var shift := _rng.randf_range(-0.5, 0.5)
++	if _rng.randf() < 0.6:
++		shift = _rng.randf_range(0.6, 1.4) * w * (1.0 if _rng.randf() < 0.5 else -1.0)
++	p.to_side = -float(p.side)
++	p.to_t = clampf(p.t + shift / seg_len, 0.03, 0.97)
++	p.goal = _kerb_spot(p, p.to_t, p.to_side)
++	return not blocked.call(p.goal)
++
++
++## Any car coming that would reach the line from `at` to `to` within a few seconds (or is right
++## there)? Checked from the kerb before stepping off.
++func _road_busy(at: Vector2, to: Vector2, cars: Dictionary) -> bool:
++	for k in 3:
++		var q := at.lerp(to, 0.25 + 0.25 * k)
++		if not _threat(q, cars, 4.0, 3.5).is_empty():
++			return true
++	return false
++
++
++## Out of a car's way without going further into the road: off the kerb side away from the
++## carriageway if there's room, else along the pavement away from the car. While crossing, on
++## to the far kerb (or back, if we'd barely set off).
++func _escape_kerb(p: Dictionary, car: Array) -> Vector2:
++	var pos: Vector2 = p.pos
++	if p.state == "cross":
++		var from: Vector2 = p.from
++		var to: Vector2 = p.goal
++		if pos.distance_to(from) < pos.distance_to(to) * 0.5:
++			p.goal = from
++			p.to_t = p.t
++			p.to_side = p.side
++			return from
++		return to
++	var a: Vector2 = p.a
++	var b: Vector2 = p.b
++	var d := (b - a).normalized()
++	var right := Vector2(-d.y, d.x)
++	var ab := b - a
++	var t := clampf((pos - a).dot(ab) / maxf(ab.length_squared(), 0.01), 0.0, 1.0)
++	var side := 1.0 if (pos - a).dot(right) >= 0.0 else -1.0
++	var kerb := _kerb_spot(p, t, side)
++	var out := right * side
++	for reach in [_rng.randf_range(2.5, 4.0), 1.5]:
++		var g: Vector2 = kerb + out * reach
++		if not blocked.call(g) and not blocked.call(kerb.lerp(g, 0.5)):
++			return g
++	var away := d if (pos - (car[0] as Vector2)).dot(d) >= 0.0 else -d
++	var seg_len := maxf(ab.length(), 0.1)
++	var run_t := clampf(t + signf(away.dot(d)) * _rng.randf_range(4.0, 6.0) / seg_len, 0.0, 1.0)
++	return _kerb_spot(p, run_t, side)
+ 
+ 
+ ## The car most about to hit pos, if any: one coming at it fast enough that it's within
+@@ -506,8 +584,8 @@ func _update_person(p: Dictionary, delta: float, pp: Vector2, cars: Dictionary)
+ 	if p.state != "flee":
+ 		var car := _threat(pos, cars, 1.6, 2.5)
+ 		if not car.is_empty():
++			p.goal = _escape_kerb(p, car)
+ 			p.state = "flee"
+-			p.goal = _escape(pos, car, _rng.randf_range(4.0, 6.0))
+ 			p.look = car[0]
+ 			p.startle = _rng.randf_range(0.12, 0.25)
+ 			p.pause = 0.0
+@@ -535,6 +613,18 @@ func _update_person(p: Dictionary, delta: float, pp: Vector2, cars: Dictionary)
+ 			p.timer -= delta
+ 			if p.timer <= 0.0:
+ 				_rejoin_path(p)
++		"wait":
++			# At the kerb, facing over the road, waiting for a gap in the traffic.
++			want = 0.0
++			fwd = -right * float(p.side)
++			p.timer -= delta
++			if p.timer <= 0.0:
++				if p.timer < -15.0:
++					p.state = "path"                  # given up waiting
++					p.next_cross = _rng.randf_range(10.0, 30.0)
++				elif not _road_busy(pos, p.goal, cars):
++					p.state = "cross"
++					p.from = pos
+ 		"cross", "rejoin":
+ 			want = p.walk * (1.2 if p.state == "cross" else 1.0)
+ 			var to: Vector2 = (p.goal as Vector2) - pos
+@@ -542,7 +632,7 @@ func _update_person(p: Dictionary, delta: float, pp: Vector2, cars: Dictionary)
+ 				fwd = to.normalized()
+ 			if to.length() < 0.3:
+ 				if p.state == "cross":
+-					_rejoin_path(p)
++					_arrive(p)
+ 				else:
+ 					p.state = "path"
+ 		_:
+@@ -552,17 +642,21 @@ func _update_person(p: Dictionary, delta: float, pp: Vector2, cars: Dictionary)
+ 				want = 0.0
+ 			else:
+ 				want = p.walk
++				p.next_cross -= delta
+ 				if _rng.randf() < 0.012 * delta:
+ 					p.pause = _rng.randf_range(3.0, 14.0)
+-				elif w <= 16.0 and _rng.randf() < 0.035 * delta and pos.distance_to(pp) > 10.0:
+-					var other: Vector2 = a.lerp(b, clampf(p.t, 0.0, 1.0)) - right * float(p.side) * _walk_off(p.road)
+-					other += d * p.dir * _rng.randf_range(1.0, 5.0)
+-					if not blocked.call(other):
+-						p.state = "cross"
+-						p.goal = other
+-	var accel := 16.0 if p.state == "flee" else 3.0
++				elif p.next_cross <= 0.0 and w <= 16.0 and pos.distance_to(pp) > 10.0:
++					p.next_cross = _rng.randf_range(8.0, 20.0)
++					if _plan_crossing(p):
++						p.state = "wait"
++						p.timer = _rng.randf_range(0.6, 2.2)
++	var accel := 16.0 if p.state == "flee" or p.state == "shaken" else 3.0
+ 	p.speed = move_toward(p.speed, want, accel * delta)
+-	if p.state == "path":
++	if p.state == "shaken":
++		pass        # pulled up short, glaring: stays put (not drifting back toward the car)
++	elif p.state == "wait":
++		pos = pos.lerp(_person_spot(p), 1.0 - exp(-10.0 * delta))
++	elif p.state == "path":
+ 		p.t += p.speed * delta * p.dir / seg_len
+ 		if p.t > 1.0 or p.t < 0.0:
+ 			_next_segment(p)
+@@ -580,7 +674,7 @@ func _update_person(p: Dictionary, delta: float, pp: Vector2, cars: Dictionary)
+ 			p.timer = 1.0
+ 	p.pos = pos
+ 	# Out in the carriageway: let the traffic know.
+-	if p.state != "path" and traffic != null:
++	if p.state != "path" and p.state != "wait" and traffic != null:
+ 		var lat := absf((pos - a).dot(right))
+ 		if lat < w * 0.5 + 0.3:
+ 			traffic.walkers.append(pos)
+@@ -628,6 +722,17 @@ func _update_person(p: Dictionary, delta: float, pp: Vector2, cars: Dictionary)
+ 		arm.rotation.x = lerpf(arm.rotation.x, target, 1.0 - exp(-18.0 * delta))
+ 
+ 
++## Made it over: carry on along the far side, maybe the other way.
++func _arrive(p: Dictionary) -> void:
++	p.t = p.to_t
++	p.side = p.to_side
++	p.dodge = 0.0
++	p.state = "path"
++	p.next_cross = _rng.randf_range(25.0, 70.0)
++	if _rng.randf() < 0.5:
++		p.dir = -int(p.dir)
++
++
+ ## Back onto the street after crossing or running: the nearest point of the segment, on
+ ## whichever side we ended up, walked to.
+ func _rejoin_path(p: Dictionary) -> void:
