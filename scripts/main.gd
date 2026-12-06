@@ -85,10 +85,14 @@ func _ready() -> void:
 	traffic.roads = terrain.get_roads()
 	traffic.player = car
 	add_child(traffic)
+	traffic.pursuit.connect(func(state: String) -> void:
+		if hud:
+			hud.police(state))
 	var life := StreetLife.new()
 	life.roads = terrain.get_roads()
 	life.blocked = terrain.is_occupied
 	life.player = car
+	life.traffic = traffic
 	add_child(life)
 	var backdrop := EgyptBackdrop.new()
 	backdrop.follow = car

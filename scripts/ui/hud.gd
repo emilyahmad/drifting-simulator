@@ -54,6 +54,21 @@ func discover(landmark_name: String, landmark_ar: String, is_new: bool) -> void:
 	_toast_t = _toast_len
 
 
+## Police pursuit: "start" lights the flashing POLICE bar, "escaped"/"caught" ends it with a note.
+var pursuit := false
+var _pursuit_t := 0.0
+
+
+func police(state: String) -> void:
+	pursuit = state == "start"
+	var ar := {"start": "الشرطة تطاردك!", "escaped": "هربت من الشرطة", "caught": "أوقفتك الشرطة"}
+	_toast_name = ""
+	_toast_ar = ar.get(state, "")
+	_toast_new = false
+	_toast_len = 3.0
+	_toast_t = _toast_len
+
+
 func now_playing(title: String, idx: int, count: int) -> void:
 	_np_title = title
 	_np_idx = idx
@@ -99,6 +114,7 @@ func _process(delta: float) -> void:
 		_np_vol_disp = lerpf(_np_vol_disp, float(_np_vol), 1.0 - exp(-16.0 * delta))
 	if cinematic:
 		_cine_t += delta
+	_pursuit_t += delta
 	queue_redraw()
 
 
@@ -109,6 +125,13 @@ func _draw() -> void:
 		_draw_cinematic(en, ar)
 		return
 	var white := Color.WHITE
+
+	# Police pursuit: a red/blue flashing strip across the top edge.
+	if pursuit:
+		var red_on := fmod(_pursuit_t * 3.2, 1.0) < 0.5
+		draw_rect(Rect2(0, 0, W * 0.5, 5), Color(1, 0.1, 0.1, 0.9 if red_on else 0.25))
+		draw_rect(Rect2(W * 0.5, 0, W * 0.5, 5), Color(0.2, 0.35, 1, 0.25 if red_on else 0.9))
+		UI.text(self, Vector2(W * 0.5, H - 70), "الشرطة", 14, Color(1, 1, 1, 0.6 + 0.4 * float(red_on)), ar, "c", 3)
 
 	# Score
 	UI.text(self, Vector2(14, 22), "النقاط", 13, white, ar)

@@ -4,11 +4,16 @@
 ##     chunky hand-painted face textures (eyes, brows, mustaches, beards). Men in white thobes or
 ##     Egyptian galabeyas, or shirt and trousers; red-and-white shemaghs or white ghutras under a
 ##     black agal, white kufis, the white turban of Upper Egypt. Women in black abayas (some with a
-##     niqab) or long skirts, in hijabs of every colour. They walk their street, stop for a chat
-##     now and then, and jump out of the way, arms up, when a car comes at them.
-##   Dogs: lean baladi street dogs in tans, browns and black; some sleep, some roam in little packs,
-##     and they love chasing a car, barking all the way.
-##   Cats: tabby, ginger, black, white; they sit by the walls, wander, and bolt from a car.
+##     niqab) or long skirts, in hijabs of every colour. They walk their street, stop for a chat,
+##     wander across the road through the traffic (which brakes for them), and when any car comes
+##     at them they flinch, sprint clear leaning into it, arms pumping, then turn and glare (or
+##     shake a fist) before walking back.
+##   Dogs: lean baladi street dogs in tans, browns and black, each with its own bark; some sleep,
+##     some roam, they trot across the road, and they love chasing your car, barking all the way.
+##   Cats: tabby, ginger, black, white; they sit by the walls, meow, wander, and from a car they
+##     jump, maybe hiss, and bolt low and fast, tail up.
+## Anything in a car's path - yours or the traffic's - gets out of it: a startled hop, then a
+## gallop (animals) or a sprint (people) off to the side.
 ## Everything is placed around the player and recycled as you drive, like the traffic.
 ##
 ## Your own models: drop .glb files in res://assets/models/street_life/people, /dogs or /cats and
@@ -28,9 +33,11 @@ const DROP := 175.0            # ...and recycled past this
 const SEE := 170.0
 const ANIM_RANGE := 70.0       # legs only swing this close (no one can tell further out)
 const CELL := 32.0
+const THREAT_CELL := 40.0      # cars binned this coarse: a 3x3 block covers any threat horizon
 const MODEL_DIR := "res://assets/models/street_life/"
 
 var player: Node3D
+var traffic: Node            # city_traffic: its cars to dodge, and it brakes for people crossing
 var roads: Array = []
 var blocked := func(_p: Vector2) -> bool: return false   # the map's building test
 
@@ -41,7 +48,8 @@ var _cats: Array[Dictionary] = []
 var _rng := RandomNumberGenerator.new()
 var _mats := {}
 var _boxes := {}
-var _barks: Array[AudioStreamWAV] = []
+var _sfx := {}                 # "bark0".."bark2" (+ "_2" double), "meow0".., "hiss": AudioStreamWAV
+var _sfx_task := -1
 var _filled := false
 var _custom := {"people": [], "dogs": [], "cats": []}
 
@@ -62,7 +70,7 @@ func _ready() -> void:
 	_rng.seed = 5150
 	_index()
 	_load_custom()
-	_build_barks()
+	_sfx_task = WorkerThreadPool.add_task(func(): _sounds_ready.call_deferred(_build_sounds()))
 	for i in PEOPLE:
 		_people.append(_make_person())
 	for i in DOGS:
@@ -72,6 +80,16 @@ func _ready() -> void:
 
 
 # --- Where to put them -----------------------------------------------------------------------
+
+func _exit_tree() -> void:
+	if _sfx_task != -1:
+		WorkerThreadPool.wait_for_task_completion(_sfx_task)
+		_sfx_task = -1
+
+
+func _sounds_ready(d: Dictionary) -> void:
+	_sfx = d
+
 
 func _index() -> void:
 	for ri in roads.size():
@@ -123,7 +141,9 @@ func _make_person() -> Dictionary:
 	add_child(node)
 	var p := {"node": node, "road": -1, "a": Vector2.ZERO, "b": Vector2.ZERO, "t": 0.0, "dir": 1, "side": 1.0,
 			"speed": 0.0, "walk": 1.3, "pause": 0.0, "dodge": 0.0, "dodge_dir": 0.0, "phase": 0.0,
-			"pos": Vector2.ZERO, "yaw": 0.0, "legs": [], "arms": [], "anim": null}
+			"pos": Vector2.ZERO, "yaw": 0.0, "legs": [], "arms": [], "anim": null,
+			"state": "path", "goal": Vector2.ZERO, "timer": 0.0, "startle": 0.0, "look": Vector2.ZERO,
+			"run": 5.0, "body": null, "man": true}
 	return p
 
 
@@ -134,8 +154,10 @@ func _dress(p: Dictionary) -> void:
 	p.legs = []
 	p.arms = []
 	p.anim = null
+	p.body = null
 	if not _custom["people"].is_empty() and _rng.randf() < 0.85:
 		p.anim = _instance_custom(node, "people", 1.7)
+		p.run = _rng.randf_range(4.3, 5.6)
 		return
 	var si := _rng.randi() % SKIN.size()
 	var skin: Color = SKIN[si]
@@ -146,6 +168,9 @@ func _dress(p: Dictionary) -> void:
 	var body := Node3D.new()
 	body.scale = Vector3.ONE * (0.66 if kid else _rng.randf_range(0.94, 1.06))
 	node.add_child(body)
+	p.body = body
+	p.man = not woman
+	p.run = 3.0 if old else (4.2 if kid else _rng.randf_range(4.4, 5.8))
 	# What they're wearing.
 	var robe := false           # galabeya / thobe / abaya: one long garment to the ankles
 	var top: Color
@@ -405,6 +430,8 @@ func _spawn_person(p: Dictionary) -> void:
 	p.pause = _rng.randf_range(2.0, 12.0) if _rng.randf() < 0.25 else 0.0
 	p.dodge = 0.0
 	p.phase = _rng.randf() * TAU
+	p.state = "path"
+	p.startle = 0.0
 	var spot := _person_spot(p)
 	if blocked.call(spot) or (_filled and spot.distance_to(_player_xz()) < SPAWN_NEAR * 0.8):
 		p.road = -1
@@ -422,72 +449,201 @@ func _person_spot(p: Dictionary) -> Vector2:
 	return a.lerp(b, p.t) + Vector2(-d.y, d.x) * off
 
 
-func _update_person(p: Dictionary, delta: float, pp: Vector2, pv: Vector2) -> void:
+## The car most about to hit pos, if any: one coming at it fast enough that it's within
+## `horizon` s along the car's path and less than `half_w` m off its line. [car pos, car velocity]
+## or [].
+func _threat(pos: Vector2, cars: Dictionary, horizon: float, half_w: float) -> Array:
+	var best: Array = []
+	var best_along := INF
+	var k := Vector2i(floori(pos.x / THREAT_CELL), floori(pos.y / THREAT_CELL))
+	var near: Array = []
+	for dx in range(-1, 2):
+		for dz in range(-1, 2):
+			var bucket = cars.get(Vector2i(k.x + dx, k.y + dz))
+			if bucket != null:
+				near.append_array(bucket)
+	for cv in near:
+		var v: Vector2 = cv[1]
+		var spd := v.length()
+		if spd < 2.5:
+			continue
+		var vn := v / spd
+		var rel: Vector2 = pos - (cv[0] as Vector2)
+		var along := rel.dot(vn)
+		if along < -1.5 or along > spd * horizon + 3.0 or along > best_along:
+			continue
+		if absf(rel.cross(vn)) < half_w:
+			best = cv
+			best_along = along
+	return best
+
+
+## Somewhere clear of a car's path: off to whichever side of its line we're already on (the other
+## if that's a wall), `dist` m out and a little ahead.
+func _escape(pos: Vector2, car: Array, dist: float) -> Vector2:
+	var v: Vector2 = car[1]
+	var vn := v.normalized()
+	var perp := Vector2(-vn.y, vn.x)
+	var sgn := signf((pos - (car[0] as Vector2)).dot(perp) + 0.001)
+	for k in 3:
+		var side := sgn if k != 1 else -sgn
+		var reach := dist if k < 2 else dist * 0.5
+		var g := pos + perp * side * reach + vn * _rng.randf_range(0.0, 1.5)
+		if not blocked.call(g) and not blocked.call(pos.lerp(g, 0.5)):
+			return g
+	return pos + perp * sgn * dist * 0.4
+
+
+func _update_person(p: Dictionary, delta: float, pp: Vector2, cars: Dictionary) -> void:
 	var a: Vector2 = p.a
 	var b: Vector2 = p.b
 	var seg_len := maxf(a.distance_to(b), 0.1)
 	var d := (b - a) / seg_len
 	var right := Vector2(-d.y, d.x)
-	# A car coming at us? Step out of its way, arms up.
-	var to_me: Vector2 = (p.pos as Vector2) - pp
-	var car_speed := pv.length()
-	var threat := false
-	if car_speed > 3.0 and to_me.length() < 9.0:
-		var along := to_me.dot(pv / car_speed)
-		var across := absf(to_me.cross(pv / car_speed))
-		threat = along > -1.0 and across < 2.4
-	if threat:
-		if p.dodge_dir == 0.0:
-			# Away from the car's line, toward the wall side if we can.
-			var side_sign := signf(to_me.dot(right) + 0.001)
-			p.dodge_dir = side_sign
-		p.dodge = move_toward(p.dodge, p.dodge_dir * 3.0, 9.0 * delta)
-	else:
-		p.dodge = move_toward(p.dodge, 0.0, 1.0 * delta)
-		if absf(p.dodge) < 0.05:
-			p.dodge_dir = 0.0
-	# Walk along, now and then stopping for a chat.
-	if p.pause > 0.0:
-		p.pause -= delta
-		p.speed = move_toward(p.speed, 0.0, 3.0 * delta)
-	else:
-		p.speed = move_toward(p.speed, p.walk, 2.0 * delta)
-		if _rng.randf() < 0.012 * delta:
-			p.pause = _rng.randf_range(3.0, 14.0)
-	p.t += p.speed * delta * p.dir / seg_len
-	if p.t > 1.0 or p.t < 0.0:
-		_next_segment(p)
-	var goal := _person_spot(p)
-	if blocked.call(goal):
-		p.dodge = move_toward(p.dodge, 0.0, 6.0 * delta)
-		goal = _person_spot(p)
-	p.pos = (p.pos as Vector2).lerp(goal, 1.0 - exp(-10.0 * delta))
+	var pos: Vector2 = p.pos
+	var w: float = roads[p.road]["w"]
+	# A car about to hit us? Flinch, then run for it.
+	if p.state != "flee":
+		var car := _threat(pos, cars, 1.6, 2.5)
+		if not car.is_empty():
+			p.state = "flee"
+			p.goal = _escape(pos, car, _rng.randf_range(4.0, 6.0))
+			p.look = car[0]
+			p.startle = _rng.randf_range(0.12, 0.25)
+			p.pause = 0.0
 	var fwd: Vector2 = d * p.dir
-	if threat:
-		fwd = -to_me.normalized() if to_me.length() > 0.1 else fwd
-	p.yaw = lerp_angle(p.yaw, atan2(-fwd.x, -fwd.y), 1.0 - exp(-6.0 * delta))
+	var want := 0.0
+	match p.state:
+		"flee":
+			if p.startle > 0.0:
+				p.startle -= delta             # frozen for a split second
+				want = 0.0
+			else:
+				want = p.run
+			var to: Vector2 = (p.goal as Vector2) - pos
+			if to.length() > 0.05:
+				fwd = to.normalized()
+			if to.length() < 0.4:
+				p.state = "shaken"
+				p.timer = _rng.randf_range(1.2, 2.6)
+		"shaken":
+			# Turn and glare at the car that nearly got us (or shake a fist at it).
+			want = 0.0
+			var lk: Vector2 = (p.look as Vector2) - pos
+			if lk.length() > 0.1:
+				fwd = lk.normalized()
+			p.timer -= delta
+			if p.timer <= 0.0:
+				_rejoin_path(p)
+		"cross", "rejoin":
+			want = p.walk * (1.2 if p.state == "cross" else 1.0)
+			var to: Vector2 = (p.goal as Vector2) - pos
+			if to.length() > 0.05:
+				fwd = to.normalized()
+			if to.length() < 0.3:
+				if p.state == "cross":
+					_rejoin_path(p)
+				else:
+					p.state = "path"
+		_:
+			# Walk along, now and then stopping for a chat, or crossing over.
+			if p.pause > 0.0:
+				p.pause -= delta
+				want = 0.0
+			else:
+				want = p.walk
+				if _rng.randf() < 0.012 * delta:
+					p.pause = _rng.randf_range(3.0, 14.0)
+				elif w <= 16.0 and _rng.randf() < 0.035 * delta and pos.distance_to(pp) > 10.0:
+					var other: Vector2 = a.lerp(b, clampf(p.t, 0.0, 1.0)) - right * float(p.side) * _walk_off(p.road)
+					other += d * p.dir * _rng.randf_range(1.0, 5.0)
+					if not blocked.call(other):
+						p.state = "cross"
+						p.goal = other
+	var accel := 16.0 if p.state == "flee" else 3.0
+	p.speed = move_toward(p.speed, want, accel * delta)
+	if p.state == "path":
+		p.t += p.speed * delta * p.dir / seg_len
+		if p.t > 1.0 or p.t < 0.0:
+			_next_segment(p)
+		var goal := _person_spot(p)
+		if blocked.call(goal):
+			p.dodge = move_toward(p.dodge, 0.0, 6.0 * delta)
+			goal = _person_spot(p)
+		pos = pos.lerp(goal, 1.0 - exp(-10.0 * delta))
+	else:
+		var step := fwd * float(p.speed) * delta
+		if not blocked.call(pos + step):
+			pos += step
+		elif p.state == "flee":
+			p.state = "shaken"
+			p.timer = 1.0
+	p.pos = pos
+	# Out in the carriageway: let the traffic know.
+	if p.state != "path" and traffic != null:
+		var lat := absf((pos - a).dot(right))
+		if lat < w * 0.5 + 0.3:
+			traffic.walkers.append(pos)
+	var turn := 12.0 if p.state == "flee" or p.state == "shaken" else 6.0
+	p.yaw = lerp_angle(p.yaw, atan2(-fwd.x, -fwd.y), 1.0 - exp(-turn * delta))
 	var node: Node3D = p.node
-	node.position = Vector3(p.pos.x, 0.05, p.pos.y)
+	node.position = Vector3(pos.x, 0.05, pos.y)
 	node.rotation.y = p.yaw
-	if (p.pos as Vector2).distance_to(pp) > ANIM_RANGE:
+	if pos.distance_to(pp) > ANIM_RANGE:
 		return
 	if p.anim != null:
-		(p.anim as AnimationPlayer).speed_scale = clampf(p.speed / 1.3, 0.0, 2.5)
+		(p.anim as AnimationPlayer).speed_scale = clampf(p.speed / 1.3, 0.0, 3.5)
 		return
-	p.phase += p.speed * delta * 4.2
-	var swing := clampf(p.speed / 1.3, 0.0, 1.4) * 0.55
+	# Gait: a walk, or a sprint (longer, faster strides, leaning in, arms pumping, bobbing).
+	var run_k := clampf((float(p.speed) - 1.8) / 2.5, 0.0, 1.0)
+	p.phase += p.speed * delta * lerpf(4.2, 2.9, run_k)
+	var swing := clampf(p.speed / 1.3, 0.0, 1.0) * lerpf(0.55, 1.0, run_k)
+	var body: Node3D = p.body
+	var startled: bool = p.state == "flee" and p.startle > 0.0
+	if body:
+		body.rotation.x = lerpf(body.rotation.x, -0.3 * run_k + (0.12 if startled else 0.0), 1.0 - exp(-10.0 * delta))
+		var hop := 0.12 if startled else 0.0
+		body.position.y = lerpf(body.position.y, absf(sin(p.phase)) * 0.08 * run_k + hop, 1.0 - exp(-20.0 * delta))
 	var legs: Array = p.legs
 	var arms: Array = p.arms
 	for i in legs.size():
 		(legs[i] as Node3D).rotation.x = sin(p.phase + PI * i) * swing
+	var now := Time.get_ticks_msec() * 0.001
 	for i in arms.size():
 		var arm: Node3D = arms[i]
-		if absf(p.dodge) > 0.6:
-			arm.rotation.x = lerpf(arm.rotation.x, 2.7, 0.3)          # hands up!
-		elif p.pause > 0.0 and i == 1:
-			arm.rotation.x = 0.5 + sin(p.phase * 0.3 + p.pause) * 0.4   # talking with his hands
+		var target: float
+		if startled:
+			target = 2.5                                           # hands up!
+		elif p.state == "shaken":
+			if i == 1 and p.man:
+				target = 2.4 + sin(now * 22.0) * 0.25              # shaking a fist
+			elif i == 1:
+				target = 1.0                                       # hand to the chest
+			else:
+				target = 0.1
+		elif p.state == "path" and p.pause > 0.0 and i == 1:
+			target = 0.5 + sin(p.phase * 0.3 + p.pause) * 0.4      # talking with his hands
 		else:
-			arm.rotation.x = -sin(p.phase + PI * i) * swing * 0.8
+			target = -sin(p.phase + PI * i) * swing * lerpf(0.8, 1.1, run_k) + 0.35 * run_k
+		arm.rotation.x = lerpf(arm.rotation.x, target, 1.0 - exp(-18.0 * delta))
+
+
+## Back onto the street after crossing or running: the nearest point of the segment, on
+## whichever side we ended up, walked to.
+func _rejoin_path(p: Dictionary) -> void:
+	var a: Vector2 = p.a
+	var b: Vector2 = p.b
+	var ab := b - a
+	var pos: Vector2 = p.pos
+	p.t = clampf((pos - a).dot(ab) / maxf(ab.length_squared(), 0.01), 0.0, 1.0)
+	var right := Vector2(-ab.y, ab.x).normalized()
+	p.side = 1.0 if (pos - a).dot(right) >= 0.0 else -1.0
+	p.dodge = 0.0
+	p.state = "rejoin"
+	p.goal = _person_spot(p)
+	if blocked.call(p.goal):
+		p.side = -p.side
+		p.goal = _person_spot(p)
 
 
 ## Carry on onto the next bit of the same street, or turn round at its end.
@@ -524,18 +680,18 @@ func _make_animal(kind: String) -> Dictionary:
 	var node := Node3D.new()
 	node.visible = false
 	add_child(node)
-	var bark: AudioStreamPlayer3D = null
-	if kind == "dogs":
-		bark = AudioStreamPlayer3D.new()
-		bark.unit_size = 6.0
-		bark.max_distance = 60.0
-		bark.volume_db = -4.0
-		bark.pitch_scale = _rng.randf_range(0.85, 1.2)
-		node.add_child(bark)
+	# Its voice: a dog's bark (big, medium or small dog), a cat's meow and hiss.
+	var bark := AudioStreamPlayer3D.new()
+	bark.unit_size = 6.0 if kind == "dogs" else 3.5
+	bark.max_distance = 60.0 if kind == "dogs" else 30.0
+	bark.volume_db = -4.0 if kind == "dogs" else -8.0
+	bark.pitch_scale = _rng.randf_range(0.93, 1.08)
+	node.add_child(bark)
 	return {"kind": kind, "node": node, "live": false, "pos": Vector2.ZERO, "home": Vector2.ZERO,
 			"target": Vector2.ZERO, "yaw": 0.0, "speed": 0.0, "state": "idle", "timer": 0.0,
 			"phase": 0.0, "legs": [], "body": null, "tail": null, "bark": bark, "next_bark": 0.0,
-			"cool": 0.0, "anim": null, "resting": false}
+			"cool": 0.0, "anim": null, "resting": false, "voice": _rng.randi() % 3, "hop": 0.0,
+			"hop_len": 0.3, "road_dir": Vector2.RIGHT, "road_w": 8.0, "crossing": false}
 
 
 func _build_animal(a: Dictionary) -> void:
@@ -609,6 +765,10 @@ func _spawn_animal(a: Dictionary) -> void:
 	# Cats keep to the walls; dogs lie about anywhere along the edge of the road.
 	var off := w * 0.5 + (2.0 if a.kind == "cats" else _rng.randf_range(-0.5, 1.8))
 	var p: Vector2 = (seg[0] as Vector2).lerp(seg[1], _rng.randf()) + Vector2(-d.y, d.x) * side * off
+	a.road_dir = d
+	a.road_w = w
+	a.crossing = false
+	a.hop = 0.0
 	if blocked.call(p) or (_filled and p.distance_to(_player_xz()) < SPAWN_NEAR * 0.8):
 		return
 	_build_animal(a)
@@ -625,7 +785,7 @@ func _spawn_animal(a: Dictionary) -> void:
 	(a.node as Node3D).visible = true
 
 
-func _update_animal(a: Dictionary, delta: float, pp: Vector2, pv: Vector2) -> void:
+func _update_animal(a: Dictionary, delta: float, pp: Vector2, pv: Vector2, cars: Dictionary) -> void:
 	var dog: bool = a.kind == "dogs"
 	var pos: Vector2 = a.pos
 	var to_car := pp - pos
@@ -635,19 +795,27 @@ func _update_animal(a: Dictionary, delta: float, pp: Vector2, pv: Vector2) -> vo
 	var heading := Vector2.ZERO
 	a.cool = maxf(a.cool - delta, 0.0)
 	a.timer -= delta
-	# What's happening.
-	if dog and a.state != "chase" and a.cool <= 0.0 and car_speed > 4.0 and dist < 28.0 and _rng.randf() < 0.6:
-		a.state = "chase"
-		a.timer = _rng.randf_range(4.0, 8.0)
-	elif not dog and dist < 11.0 and car_speed > 1.5 and a.state != "flee":
+	a.hop = maxf(float(a.hop) - delta, 0.0)
+	# What's happening. A car about to run it over (any car) beats everything: a startled jump,
+	# then a dash off its line. Cats spook from further, and from you even when you're slow.
+	var car := _threat(pos, cars, 1.5 if dog else 2.2, 2.8 if dog else 3.4)
+	if car.is_empty() and not dog and dist < 7.0 and car_speed > 1.5:
+		car = [pp, pv]
+	if not car.is_empty() and a.state != "flee" and not (a.state == "chase" and car[0] == pp):
 		a.state = "flee"
 		a.timer = _rng.randf_range(1.5, 3.0)
-		var away := -to_car.normalized()
-		a.target = pos + away.rotated(_rng.randf_range(-0.7, 0.7)) * 9.0
-	elif dog and a.state != "chase" and dist < 5.0 and car_speed > 2.0:
-		a.state = "flee"
-		a.timer = 1.2
-		a.target = pos - to_car.normalized() * 6.0
+		a.crossing = false
+		a.target = _escape(pos, car, _rng.randf_range(6.0, 9.0) if dog else _rng.randf_range(7.0, 11.0))
+		a.hop_len = 0.22 if dog else 0.3
+		a.hop = a.hop_len
+		a.speed = 0.0
+		if not dog and (car[0] as Vector2).distance_to(pos) < 9.0 and _rng.randf() < 0.5:
+			_say(a, "hiss")
+	elif dog and a.state != "chase" and a.state != "flee" and a.cool <= 0.0 and car_speed > 4.0 and dist < 28.0 and _rng.randf() < 0.6:
+		a.state = "chase"
+		a.timer = _rng.randf_range(4.0, 8.0)
+	elif not dog and dist < 25.0 and (a.state == "idle" or a.state == "walk") and _rng.randf() < 0.06 * delta:
+		_say(a, "meow%d" % (_rng.randi() % 4))
 	match a.state:
 		"chase":
 			# Run alongside the car (just off its flank), barking.
@@ -658,17 +826,15 @@ func _update_animal(a: Dictionary, delta: float, pp: Vector2, pv: Vector2) -> vo
 			heading = (spot - pos).normalized()
 			want_speed = minf(9.5, maxf(spot.distance_to(pos) * 2.0, 3.0))
 			a.next_bark -= delta
-			if a.next_bark <= 0.0 and a.bark != null and not _barks.is_empty():
-				var player_3d: AudioStreamPlayer3D = a.bark
-				player_3d.stream = _barks[_rng.randi() % _barks.size()]
-				player_3d.play()
-				a.next_bark = _rng.randf_range(0.35, 0.9)
+			if a.next_bark <= 0.0:
+				_say(a, "bark%d%s" % [a.voice, "_2" if _rng.randf() < 0.35 else ""])
+				a.next_bark = _rng.randf_range(0.5, 1.2)
 			if a.timer <= 0.0 or pos.distance_to(a.home) > 70.0:
 				a.state = "home"
 				a.cool = _rng.randf_range(8.0, 20.0)
 		"flee":
 			heading = ((a.target as Vector2) - pos).normalized()
-			want_speed = 7.5 if dog else 5.5
+			want_speed = 0.0 if a.hop > 0.0 else (8.5 if dog else 7.0)
 			if a.timer <= 0.0 or pos.distance_to(a.target) < 0.8:
 				a.state = "idle"
 				a.home = pos
@@ -681,8 +847,11 @@ func _update_animal(a: Dictionary, delta: float, pp: Vector2, pv: Vector2) -> vo
 				a.timer = _rng.randf_range(3.0, 10.0)
 		"walk":
 			heading = ((a.target as Vector2) - pos).normalized()
-			want_speed = 1.2 if dog else 0.6
+			want_speed = (1.2 if dog else 0.6) * (1.6 if a.crossing else 1.0)
 			if pos.distance_to(a.target) < 0.6 or a.timer <= 0.0:
+				if a.crossing:
+					a.home = pos
+				a.crossing = false
 				a.state = "idle"
 				a.timer = _rng.randf_range(3.0, 12.0)
 		"rest":
@@ -697,12 +866,25 @@ func _update_animal(a: Dictionary, delta: float, pp: Vector2, pv: Vector2) -> vo
 					a.timer = _rng.randf_range(10.0, 30.0)
 				else:
 					a.state = "walk"
-					var ang := _rng.randf() * TAU
-					a.target = (a.home as Vector2) + Vector2(cos(ang), sin(ang)) * _rng.randf_range(1.0, 7.0)
 					a.timer = 12.0
-	a.speed = move_toward(a.speed, want_speed, (14.0 if want_speed > a.speed else 6.0) * delta)
+					var rd: Vector2 = a.road_dir
+					var across := Vector2(-rd.y, rd.x)
+					if (pos - (a.home as Vector2)).dot(across) < 0.0:
+						across = -across
+					var over := pos - across * (float(a.road_w) + _rng.randf_range(2.0, 4.0)) + rd * _rng.randf_range(-3.0, 3.0)
+					if r < 0.42 and not blocked.call(over) and dist > 15.0:
+						a.target = over                  # off across the road
+						a.crossing = true
+						a.timer = 20.0
+					else:
+						var ang := _rng.randf() * TAU
+						a.target = (a.home as Vector2) + Vector2(cos(ang), sin(ang)) * _rng.randf_range(1.0, 7.0)
+	var accel := 30.0 if a.state == "flee" else 14.0
+	a.speed = move_toward(a.speed, want_speed, (accel if want_speed > a.speed else 6.0) * delta)
 	if heading != Vector2.ZERO:
-		a.yaw = rotate_toward(a.yaw, atan2(-heading.x, -heading.y), delta * 7.0)
+		# Whips round on the spot when startled; otherwise turns as it goes.
+		var rate := 16.0 if a.state == "flee" else 7.0
+		a.yaw = rotate_toward(a.yaw, atan2(-heading.x, -heading.y), delta * rate)
 	var step: Vector2 = Vector2(-sin(a.yaw), -cos(a.yaw)) * a.speed * delta
 	var next: Vector2 = pos + step
 	if not blocked.call(next):
@@ -711,8 +893,13 @@ func _update_animal(a: Dictionary, delta: float, pp: Vector2, pv: Vector2) -> vo
 		a.state = "idle"
 		a.timer = 1.0
 	a.pos = pos
+	if (a.crossing or a.state == "flee") and dog and traffic != null:
+		traffic.walkers.append(pos)
 	var node: Node3D = a.node
-	node.position = Vector3(pos.x, 0.05, pos.y)
+	var hop_y := 0.0
+	if a.hop > 0.0:
+		hop_y = sin((1.0 - a.hop / a.hop_len) * PI) * (0.22 if dog else 0.32)
+	node.position = Vector3(pos.x, 0.05 + hop_y, pos.y)
 	node.rotation.y = a.yaw
 	if dist > ANIM_RANGE:
 		return
@@ -727,17 +914,35 @@ func _update_animal(a: Dictionary, delta: float, pp: Vector2, pv: Vector2) -> vo
 	else:
 		body.rotation.x = lerpf(body.rotation.x, 0.55 if resting else 0.0, 0.2)
 		body.position.y = lerpf(body.position.y, -0.05 if resting else 0.0, 0.2)
-	a.phase += a.speed * delta * (5.0 if dog else 9.0)
-	var swing := clampf(a.speed / 2.0, 0.0, 1.0) * 0.7
+	# Gait: a walk/trot (diagonal legs together) blending into a gallop (front pair, then back
+	# pair, the spine rocking and the body stretching low) at speed.
+	var run_k := clampf((float(a.speed) - 2.5) / 3.0, 0.0, 1.0)
+	a.phase += a.speed * delta * (lerpf(5.0, 2.3, run_k) if dog else lerpf(9.0, 3.4, run_k))
+	var swing := clampf(a.speed / 2.0, 0.0, 1.0) * lerpf(0.7, 1.05, run_k)
 	var legs: Array = a.legs
 	for i in legs.size():
 		var leg: Node3D = legs[i]
 		if resting:
 			leg.rotation.x = lerpf(leg.rotation.x, -1.45 if i < 2 else 1.45, 0.2) if dog else 0.0
+		elif a.hop > 0.0:
+			leg.rotation.x = lerpf(leg.rotation.x, 0.5 if i < 2 else -0.5, 0.4)    # legs splayed mid-jump
 		else:
-			leg.rotation.x = sin(a.phase + (PI if i == 1 or i == 2 else 0.0)) * swing
+			var trot := PI if i == 1 or i == 2 else 0.0
+			var gallop := (0.0 if i < 2 else PI * 0.85) + (0.35 if i % 2 == 1 else 0.0)
+			leg.rotation.x = sin(a.phase + lerpf(trot, gallop, run_k)) * swing
+	if not resting:
+		body.rotation.x = sin(a.phase) * 0.14 * run_k
+		var crouch := -0.05 if not dog and a.state == "flee" else 0.0
+		body.position.y = absf(sin(a.phase)) * 0.06 * run_k + crouch
 	var tail: Node3D = a.tail
-	tail.rotation.y = sin(Time.get_ticks_msec() * 0.012) * (0.6 if a.state == "chase" else 0.25)
+	var t := Time.get_ticks_msec() * 0.001
+	if a.state == "flee":
+		# Dogs tuck the tail; cats carry it straight up, bristling.
+		tail.rotation.x = lerpf(tail.rotation.x, 0.9 if dog else -0.8, 0.3)
+		tail.rotation.y = 0.0
+	else:
+		tail.rotation.x = lerpf(tail.rotation.x, 0.0, 0.1)
+		tail.rotation.y = sin(t * 12.0) * (0.6 if a.state == "chase" else 0.25)
 
 
 # --- Frame -----------------------------------------------------------------------------------
@@ -748,11 +953,23 @@ func _physics_process(delta: float) -> void:
 	var pp := _player_xz()
 	var v3: Vector3 = player.linear_velocity if player is RigidBody3D else Vector3.ZERO
 	var pv := Vector2(v3.x, v3.z)
+	# Every car near enough to matter: the traffic's and yours.
+	var list: Array = traffic.cars_near(pp, 90.0) if traffic != null else []
+	if pv.length_squared() > 6.0:
+		list.append([pp, pv])
+	var cars := {}
+	for cv in list:
+		var ck := Vector2i(floori(cv[0].x / THREAT_CELL), floori(cv[0].y / THREAT_CELL))
+		if not cars.has(ck):
+			cars[ck] = []
+		cars[ck].append(cv)
+	if traffic != null:
+		traffic.walkers.clear()
 	for p in _people:
 		if p.road < 0:
 			_spawn_person(p)
 			continue
-		_update_person(p, delta, pp, pv)
+		_update_person(p, delta, pp, cars)
 		if (p.pos as Vector2).distance_to(pp) > DROP:
 			_spawn_person(p)
 	for group in [_dogs, _cats]:
@@ -760,7 +977,7 @@ func _physics_process(delta: float) -> void:
 			if not a.live:
 				_spawn_animal(a)
 				continue
-			_update_animal(a, delta, pp, pv)
+			_update_animal(a, delta, pp, pv, cars)
 			if (a.pos as Vector2).distance_to(pp) > DROP and a.state != "chase":
 				_spawn_animal(a)
 	_filled = true
@@ -839,28 +1056,156 @@ func _instance_custom(parent: Node3D, kind: String, height: float) -> AnimationP
 
 
 ## A few short barks: a falling, growly tone with a breathy edge, each a little different.
-func _build_barks() -> void:
-	var rate := 22050
-	for v in 4:
-		var dur := 0.16 + v * 0.03
-		var f0 := 520.0 + v * 70.0
-		var frames := int(dur * rate)
-		var data := PackedByteArray()
-		data.resize(frames * 2)
-		var ph := 0.0
-		var noise := RandomNumberGenerator.new()
-		noise.seed = 40 + v
-		for i in frames:
-			var t := float(i) / rate
-			var x := t / dur
-			var f := f0 * (1.15 - 0.55 * x)
-			ph += f / rate
-			var env := minf(t / 0.008, 1.0) * pow(1.0 - x, 1.6)
-			var s := sin(ph * TAU) * 0.6 + sin(ph * TAU * 2.0) * 0.3 + sin(ph * TAU * 3.0) * 0.18
-			s = tanh(s * 2.2) * 0.8 + noise.randf_range(-1.0, 1.0) * 0.22
-			data.encode_s16(i * 2, int(clampf(s * env, -1.0, 1.0) * 0.8 * 32767.0))
-		var wav := AudioStreamWAV.new()
-		wav.format = AudioStreamWAV.FORMAT_16_BITS
-		wav.mix_rate = rate
-		wav.data = data
-		_barks.append(wav)
+func _say(a: Dictionary, sound: String) -> void:
+	var sp: AudioStreamPlayer3D = a.bark
+	if sp == null or not _sfx.has(sound) or (sp.playing and sound != "hiss"):
+		return
+	sp.stream = _sfx[sound]
+	sp.play()
+
+
+## All the animal sounds, synthesised the way a voice works: a buzzy source (the vocal cords: a
+## sawtooth at the pitch, plus breath noise) through two resonant band-pass filters (the throat
+## and mouth formants), each with its own pitch and formant contour over time.
+##   Barks, three dogs: a deep "woof", a mid "ruff" and a small dog's "yap", each also doubled.
+##   Meows: a long plaintive "mi-aaa-ow", a short "mrrp?", a kitten's mew, a complaining "maow".
+##   Hiss: breathy noise, high-passed.
+static func _build_sounds() -> Dictionary:
+	var out := {}
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 909
+	# [f0, duration, F1 start/peak/end, F2, roughness]
+	var dogs := [
+		[170.0, 0.24, Vector3(420, 650, 480), Vector3(1000, 1250, 1050), 0.35],
+		[290.0, 0.17, Vector3(600, 850, 650), Vector3(1350, 1650, 1400), 0.45],
+		[520.0, 0.11, Vector3(900, 1150, 950), Vector3(2000, 2400, 2100), 0.3],
+	]
+	for v in dogs.size():
+		var d: Array = dogs[v]
+		var one := _voice(func(x: float) -> float:
+				return float(d[0]) * (0.85 + 0.4 * sin(minf(x * 3.0, 1.0) * PI * 0.5) - 0.35 * x),
+			func(x: float) -> Vector2:
+				var f1: Vector3 = d[2]
+				var f2: Vector3 = d[3]
+				var k := minf(x * 3.0, 1.0)
+				var e := clampf((x - 0.33) / 0.67, 0.0, 1.0)
+				return Vector2(lerpf(lerpf(f1.x, f1.y, k), f1.z, e), lerpf(lerpf(f2.x, f2.y, k), f2.z, e)),
+			d[1], d[4], 0.006, 0.55, rng)
+		out["bark%d" % v] = _to_wav(one)
+		var two := one.duplicate()
+		two.append_array(PackedFloat32Array(range(int(0.11 * 22050)).map(func(_i): return 0.0)))
+		var second := _voice(func(x: float) -> float:
+				return float(d[0]) * 0.92 * (0.85 + 0.4 * sin(minf(x * 3.0, 1.0) * PI * 0.5) - 0.35 * x),
+			func(x: float) -> Vector2:
+				var f1: Vector3 = d[2]
+				var f2: Vector3 = d[3]
+				return Vector2(lerpf(f1.y, f1.z, x), lerpf(f2.y, f2.z, x)),
+			float(d[1]) * 0.85, d[4], 0.006, 0.55, rng)
+		two.append_array(second)
+		out["bark%d_2" % v] = _to_wav(two)
+	# Cat vowels: "i" (F1 350, F2 2400), "a" (900, 1500), "u/o" (450, 850).
+	var meows := [
+		[0.75, Vector3(520, 760, 430), [Vector2(350, 2400), Vector2(900, 1550), Vector2(450, 850)]],   # mi-aaa-ow
+		[0.28, Vector3(380, 420, 560), [Vector2(500, 1200), Vector2(800, 1500), Vector2(700, 1700)]],  # mrrp?
+		[0.45, Vector3(850, 1000, 780), [Vector2(450, 2600), Vector2(1000, 1900), Vector2(600, 1200)]], # kitten
+		[0.6, Vector3(430, 560, 380), [Vector2(600, 1600), Vector2(950, 1400), Vector2(500, 900)]],    # maow
+	]
+	for m in meows.size():
+		var e: Array = meows[m]
+		var pc: Vector3 = e[1]
+		var vow: Array = e[2]
+		var buf := _voice(func(x: float) -> float:
+				var p := lerpf(pc.x, pc.y, smoothstep(0.0, 0.35, x)) if x < 0.35 else lerpf(pc.y, pc.z, smoothstep(0.35, 1.0, x))
+				return p * (1.0 + 0.02 * sin(x * float(e[0]) * TAU * 6.0)),
+			func(x: float) -> Vector2:
+				if x < 0.4:
+					return (vow[0] as Vector2).lerp(vow[1], smoothstep(0.05, 0.4, x))
+				return (vow[1] as Vector2).lerp(vow[2], smoothstep(0.45, 1.0, x)),
+			e[0], 0.08, 0.04, 0.3, rng)
+		out["meow%d" % m] = _to_wav(buf)
+	# Hiss.
+	var n := int(0.6 * 22050)
+	var hs := PackedFloat32Array()
+	hs.resize(n)
+	var prev := 0.0
+	for i in n:
+		var x := float(i) / n
+		var raw := rng.randf_range(-1.0, 1.0)
+		var hp := raw - prev * 0.85
+		prev = raw
+		hs[i] = hp * 0.45 * minf(x / 0.04, 1.0) * pow(1.0 - x, 1.2)
+	out["hiss"] = _to_wav(hs)
+	return out
+
+
+## One voiced sound: pitch(x) and formants(x) over x = 0..1 of `dur` s; `rough` adds breath and
+## pitch jitter (a bark is rough, a meow smooth); `attack` s; `breath` is the share of noise.
+static func _voice(pitch: Callable, formants: Callable, dur: float, rough: float, attack: float, breath: float, rng: RandomNumberGenerator) -> PackedFloat32Array:
+	var rate := 22050.0
+	var n := int(dur * rate)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	# Source: a sawtooth at the pitch (jittered for roughness) plus breath noise.
+	var ph := 0.0
+	var f := 100.0
+	var jitter := 0.0
+	for i in n:
+		var x := float(i) / n
+		if i % 8 == 0:
+			if i % 64 == 0:
+				jitter = rng.randf_range(-1.0, 1.0) * rough * 0.08
+			f = float(pitch.call(x)) * (1.0 + jitter)
+		ph = fmod(ph + f / rate, 1.0)
+		out[i] = (2.0 * ph - 1.0) * (1.0 - breath * 0.5) + rng.randf_range(-1.0, 1.0) * breath * (0.4 + rough)
+	# Formant filtering in a second pass (fixed-step coefficients every 32 samples).
+	var res := PackedFloat32Array()
+	res.resize(n)
+	for k in 2:
+		var x1 := 0.0
+		var x2 := 0.0
+		var y1 := 0.0
+		var y2 := 0.0
+		var b0 := 0.0
+		var a0 := 1.0
+		var a1 := 0.0
+		var a2 := 0.0
+		var q := 4.5 if k == 0 else 6.0
+		var gain := 1.0 if k == 0 else 0.6
+		for i in n:
+			if i % 32 == 0:
+				var fmk: Vector2 = formants.call(float(i) / n)
+				var w0 := TAU * minf(fmk[k], rate * 0.45) / rate
+				var al := sin(w0) / (2.0 * q)
+				b0 = al
+				a0 = 1.0 + al
+				a1 = -2.0 * cos(w0)
+				a2 = 1.0 - al
+			var xin := out[i]
+			var y := (b0 * xin - b0 * x2 - a1 * y1 - a2 * y2) / a0
+			x2 = x1
+			x1 = xin
+			y2 = y1
+			y1 = y
+			res[i] += y * gain
+	# Envelope, a touch of the raw source for buzz, and normalise.
+	var peak := 0.001
+	for i in n:
+		var x := float(i) / n
+		var env := minf(x * dur / attack, 1.0) * (1.0 - smoothstep(0.6, 1.0, x))
+		res[i] = (res[i] * 2.5 + out[i] * 0.06) * env
+		peak = maxf(peak, absf(res[i]))
+	for i in n:
+		res[i] = tanh(res[i] / peak * 1.3) * 0.8
+	return res
+
+
+static func _to_wav(buf: PackedFloat32Array) -> AudioStreamWAV:
+	var data := PackedByteArray()
+	data.resize(buf.size() * 2)
+	for i in buf.size():
+		data.encode_s16(i * 2, int(clampf(buf[i], -1.0, 1.0) * 32000.0))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = 22050
+	wav.data = data
+	return wav
