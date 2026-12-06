@@ -1,0 +1,19 @@
+[remap]
+
+importer="mp3"
+type="AudioStreamMP3"
+uid="uid://88w5pukdbmv1"
+path="res://.godot/imported/11 - Jorge Ben Jor - Take It Easy My Brother Charles.mp3-24358750a4e4741c8d84da0fffff7274.mp3str"
+
+[deps]
+
+source_file="res://assets/music/11 - Jorge Ben Jor - Take It Easy My Brother Charles.mp3"
+dest_files=["res://.godot/imported/11 - Jorge Ben Jor - Take It Easy My Brother Charles.mp3-24358750a4e4741c8d84da0fffff7274.mp3str"]
+
+[params]
+
+loop=false
+loop_offset=0
+bpm=0
+beat_count=0
+bar_beats=4

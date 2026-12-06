@@ -1,0 +1,19 @@
+[remap]
+
+importer="mp3"
+type="AudioStreamMP3"
+uid="uid://wjplemead06d"
+path="res://.godot/imported/13 - Rich Girl - Desert Mashup.mp3-2e10f41c568fb7398dead84d11cae50e.mp3str"
+
+[deps]
+
+source_file="res://assets/music/13 - Rich Girl - Desert Mashup.mp3"
+dest_files=["res://.godot/imported/13 - Rich Girl - Desert Mashup.mp3-2e10f41c568fb7398dead84d11cae50e.mp3str"]
+
+[params]
+
+loop=false
+loop_offset=0
+bpm=0
+beat_count=0
+bar_beats=4

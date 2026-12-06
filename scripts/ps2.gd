@@ -17,6 +17,39 @@ static func material(tint: Color, tex: Texture2D = null, vertex_color := false, 
 	return m
 
 
+## Same look without vertex snapping, for large ground surfaces (snapping makes layered ground z-fight).
+static func ground_material(tint: Color, tex: Texture2D = null, vertex_color := false, uv_scale := 1.0, affine := 1.0) -> ShaderMaterial:
+	var m := material(tint, tex, vertex_color, uv_scale, affine)
+	m.set_shader_parameter("snap_vertices", false)
+	return m
+
+
+## Cut-out foliage (palm leaves): the same shader drawn double-sided, with texels under half
+## alpha discarded. Built once from the PS2 shader's own code so the two never drift apart.
+static var _foliage_shader: Shader
+
+static func foliage_material(tex: Texture2D) -> ShaderMaterial:
+	if _foliage_shader == null:
+		var code := SHADER.code
+		assert(code.contains("cull_back") and code.contains("ALBEDO = c.rgb;"))
+		code = code.replace("cull_back", "cull_disabled")
+		code = code.replace("ALBEDO = c.rgb;", "ALBEDO = c.rgb;\n\tALPHA = c.a;\n\tALPHA_SCISSOR_THRESHOLD = 0.5;")
+		_foliage_shader = Shader.new()
+		_foliage_shader.code = code
+	var m := material(Color.WHITE, tex, false, 1.0, 0.0)
+	m.shader = _foliage_shader
+	return m
+
+
+## Low-res copy of a texture (decompressed if need be), for the PS2 look and less shimmer.
+static func shrink(tex: Texture2D, size: int) -> ImageTexture:
+	var img := tex.get_image()
+	if img.is_compressed():
+		img.decompress()
+	img.resize(size, size, Image.INTERPOLATE_LANCZOS)
+	return ImageTexture.create_from_image(img)
+
+
 ## Tileable 64x64 sand grain texture with faint wind ripples, posterized.
 static func sand_texture(size := 64) -> ImageTexture:
 	var noise := FastNoiseLite.new()
@@ -31,6 +64,22 @@ static func sand_texture(size := 64) -> ImageTexture:
 			var b := 0.80 + v * 0.14 + ripple * 0.08
 			b = floor(b * 12.0) / 12.0
 			img.set_pixel(x, y, Color(b, b * 0.97, b * 0.94, 1.0))
+	return ImageTexture.create_from_image(img)
+
+
+## One 16x16 window bay (plain wall in the top-left pixel, dark window, balcony ledge) that tiles
+## into a Cairo apartment-block facade; white so vertex colours tint the wall.
+static func facade_texture() -> ImageTexture:
+	var img := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	img.fill(Color(1, 1, 1, 1))
+	for y in range(4, 12):
+		for x in range(5, 11):
+			img.set_pixel(x, y, Color(0.16, 0.2, 0.27))
+	for x in 16:
+		img.set_pixel(x, 13, Color(0.62, 0.6, 0.58))
+		img.set_pixel(x, 14, Color(0.78, 0.76, 0.72))
+	for x in range(4, 12):
+		img.set_pixel(x, 12, Color(0.7, 0.68, 0.64))
 	return ImageTexture.create_from_image(img)
 
 

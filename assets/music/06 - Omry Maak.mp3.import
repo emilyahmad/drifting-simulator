@@ -1,0 +1,19 @@
+[remap]
+
+importer="mp3"
+type="AudioStreamMP3"
+uid="uid://b564g8a6puwha"
+path="res://.godot/imported/06 - Omry Maak.mp3-a926397899039d98989b2746617e0b0f.mp3str"
+
+[deps]
+
+source_file="res://assets/music/06 - Omry Maak.mp3"
+dest_files=["res://.godot/imported/06 - Omry Maak.mp3-a926397899039d98989b2746617e0b0f.mp3str"]
+
+[params]
+
+loop=false
+loop_offset=0
+bpm=0
+beat_count=0
+bar_beats=4

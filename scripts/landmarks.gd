@@ -783,12 +783,12 @@ func _build_railway() -> void:
 	var wood := Color(0.36, 0.25, 0.16)
 	const TRACK_Z := 6.0
 	# Track: sleepers every 1.6 m and rail segments every 8 m, following the ground.
-	var x := -150.0
-	while x < 150.0:
+	var x := -75.0
+	while x < 75.0:
 		_box(Vector3(0.35, 0.12, 2.6), _ground(c + Vector2(x, TRACK_Z)) + Vector3(0, 0.06, 0), wood)
 		x += 1.6
-	x = -150.0
-	while x < 150.0:
+	x = -75.0
+	while x < 75.0:
 		var a := _ground(c + Vector2(x, TRACK_Z))
 		var b := _ground(c + Vector2(x + 8.0, TRACK_Z))
 		for rz in [-0.75, 0.75]:

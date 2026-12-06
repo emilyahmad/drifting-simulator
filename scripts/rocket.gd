@@ -1,35 +1,24 @@
-## Rocket boosters: hold SHIFT to lift off and fly for a few seconds on a recharging fuel tank.
-## Lives under the car (a RigidBody3D) and pushes it with forces each physics tick. While
-## airborne, A/D yaws the car and it self-levels so it comes down on its wheels.
-## Draws the exhaust flames + glow and plays a synthesized rocket roar.
+## Nitro boost: hold SHIFT for a strong forward push and a higher top speed (no fuel limit).
+## Lives under the car (a RigidBody3D) and pushes it along its heading each physics tick.
+## Draws the exhaust flames + glow and plays a synthesized roar.
 extends Node3D
 
-const BURN_TIME := 3.5          # s of full burn on a full tank
-const RECHARGE_TIME := 6.0      # s to refill an empty tank
-const RECHARGE_DELAY := 0.8     # s after landing / letting go before it starts refilling
-const GLIDE_FALL := 10.0        # m/s max fall speed after a rocket flight (soft landings)
-const RELOCK_FUEL := 0.3        # after running dry, rockets stay off until refilled to this
-const LIFT := 15.5              # m/s² upward (gravity is 9.8, so it climbs)
-const PUSH := 9.0               # m/s² forward (more with W held)
-const MAX_CLIMB := 13.0         # m/s vertical speed cap
-const MAX_ALT := 90.0           # m above the ground: thrust fades out near this ceiling
-const AIR_YAW_RATE := 1.8       # rad/s turn rate in the air at full steer
-const LEVEL_TORQUE := 9000.0
-const VOLUME_DB := -6.0
+const PUSH := 22.0              # m/s² forward while boosting (on top of the engine)
+const BOOST_MAX_SPEED := 100.0  # m/s (~360 km/h): the push fades out towards this
+const GRIP_ASSIST := 1.0        # push also applies while drifting, along the car's heading
+const VOLUME_DB := -22.0
+const INSIDE_DB := -10.0       # extra attenuation when the camera is inside the car
 
-var fuel := 1.0                 # 0..1, read by the HUD
-var locked := false             # ran dry: waiting for RELOCK_FUEL
 var firing := false
 var enabled := true             # car turns this off in menus / cinematics
 
 var _car: RigidBody3D
-var _idle_t := 0.0
-var _flew := false              # in the air because of the rockets: glide down gently
 var _flames: Array[Node3D] = []     # pivots at each nozzle; the flame cone hangs off -Y
 var _flame_mat: StandardMaterial3D
 var _light: OmniLight3D
 var _sfx: AudioStreamPlayer3D
 var _sfx_level := 0.0
+var inside := false            # cockpit view: the roar is muffled by the cabin
 var _t := 0.0
 
 
@@ -83,60 +72,18 @@ func fit(size: Vector3, ground_y: float) -> void:
 	_light.position = Vector3(0, y, z + 1.2)
 
 
-## Called from the car's _physics_process. `grounded` = wheels touching, `steer` = -1..1,
-## `throttle` = 0..1, `ground_h` = terrain height below the car.
-func step(delta: float, grounded: int, steer: float, throttle: float, ground_h: float) -> void:
-	var want := enabled and Input.is_action_pressed("rocket")
-	if locked and fuel >= RELOCK_FUEL:
-		locked = false
-	firing = want and not locked and fuel > 0.0
-	if firing:
-		fuel = maxf(fuel - delta / BURN_TIME, 0.0)
-		_idle_t = 0.0
-		if fuel <= 0.0:
-			locked = true
-		var m := _car.mass
-		var v := _car.linear_velocity
-		var alt := _car.global_position.y - ground_h
-		var ceiling := 1.0 - smoothstep(MAX_ALT - 15.0, MAX_ALT, alt)
-		var climb := clampf((MAX_CLIMB - v.y) / 4.0, 0.0, 1.0)
-		_car.apply_central_force(Vector3.UP * m * LIFT * maxf(climb * ceiling, 9.8 / LIFT * ceiling))
-		var fwd := -_car.global_transform.basis.z
-		fwd.y = 0.0
-		if fwd.length() > 0.1:
-			_car.apply_central_force(fwd.normalized() * m * PUSH * (0.5 + 0.5 * throttle))
-	elif grounded > 0:
-		# Refuels only on the ground, so flights stay short hops rather than endless hovering.
-		_idle_t += delta
-		if _idle_t > RECHARGE_DELAY:
-			fuel = minf(fuel + delta / RECHARGE_TIME, 1.0)
-	else:
-		_idle_t = 0.0
-
-	if firing:
-		_flew = true
-	elif grounded >= 3:
-		_flew = false
-	if grounded == 0:
-		_air_control(steer)
-		# After a flight, cap the fall speed so the landing doesn't kill all your speed.
-		if _flew and not firing and _car.linear_velocity.y < -GLIDE_FALL:
-			var excess := -GLIDE_FALL - _car.linear_velocity.y
-			_car.apply_central_force(Vector3.UP * _car.mass * minf(excess * 6.0, 25.0))
-
-
-## In the air: turn with A/D and keep the car upright so it lands on its wheels.
-func _air_control(steer: float) -> void:
-	var up := _car.global_transform.basis.y
-	var w := _car.angular_velocity
-	var k := 1.0 if firing else 0.5
-	# Level: rotate the car's up toward world up, with damping on the tilt rate.
-	var level := up.cross(Vector3.UP) * LEVEL_TORQUE * k
-	var tilt_w := w - Vector3.UP * w.dot(Vector3.UP)
-	_car.apply_torque(level - tilt_w * LEVEL_TORQUE * 0.25 * k)
-	# Yaw toward the requested turn rate.
-	var yaw_err := steer * AIR_YAW_RATE - w.dot(Vector3.UP)
-	_car.apply_torque(Vector3.UP * yaw_err * 2500.0 * k)
+## Called from the car's _physics_process.
+func step(_delta: float, grounded: int) -> void:
+	firing = enabled and Input.is_action_pressed("rocket")
+	if not firing or grounded == 0:
+		return
+	var fwd := -_car.global_transform.basis.z
+	fwd.y = 0.0
+	if fwd.length() < 0.1:
+		return
+	var speed := _car.linear_velocity.length()
+	var fade := clampf(1.0 - speed / BOOST_MAX_SPEED, 0.0, 1.0)
+	_car.apply_central_force(fwd.normalized() * _car.mass * PUSH * fade * GRIP_ASSIST)
 
 
 func _process(delta: float) -> void:
@@ -152,7 +99,7 @@ func _process(delta: float) -> void:
 	if _sfx_level > 0.01:
 		if not _sfx.playing:
 			_sfx.play()
-		_sfx.volume_db = VOLUME_DB + linear_to_db(_sfx_level)
+		_sfx.volume_db = VOLUME_DB + (INSIDE_DB if inside else 0.0) + linear_to_db(_sfx_level)
 	elif _sfx.playing:
 		_sfx.stop()
 

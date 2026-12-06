@@ -32,36 +32,38 @@ const END_CROSSFADE := 2.0
 # file -> [tonic pitch class (C=0), horn interval (3 = minor 3rd, 4 = major 3rd,
 # 7 = 5th where major/minor or the tonic was ambiguous), tuning offset in cents].
 const KEYS := {
-	"01 - nancy ajram freestyle.mp3": [1, 3, 2],          # C# minor
-	"02 - Bad Girls.mp3": [1, 7, 6],                      # C# (5th)
-	"03 - Amr Diab - Ana Ayesh.mp3": [10, 3, 5],          # A# minor
-	"04 - Amr Diab - Waadtak.mp3": [0, 3, 31],            # C minor, tuned +31c
-	"05 - Omry Maak.mp3": [4, 3, -3],                     # E minor
-	"06 - Tame Impala - Borderline.mp3": [7, 3, -1],      # G minor
-	"07 - Travis Scott - Skeletons.mp3": [7, 3, 4],       # G minor
-	"08 - CeeLo Green - Bright Lights Bigger City.mp3": [11, 7, -2],  # B (5th)
-	"09 - Tamally Maak.mp3": [0, 3, 1],                   # C minor
-	"10 - Jorge Ben Jor - Take It Easy My Brother Charles.mp3": [8, 3, 41],  # G# minor, +41c
-	"11 - Genie In a Bottle.mp3": [5, 3, -1],             # F minor
-	"12 - Rich Girl - Desert Mashup.mp3": [10, 4, 3],     # A# major
-	"13 - A Whole New World (Arabic Cover).mp3": [11, 4, -1],  # B major
-	"14 - Amr Diab - Kan Tayeb.mp3": [9, 4, -2],          # A major
+	"01 - Amr Diab - Khalik Maaya ｜ عمرو دياب - خليك معايا.mp3": [2, 3, 0],  # D minor
+	"02 - nancy ajram freestyle.mp3": [1, 3, 2],          # C# minor
+	"03 - Bad Girls.mp3": [1, 7, 6],                      # C# (5th)
+	"04 - Amr Diab - Ana Ayesh.mp3": [10, 3, 5],          # A# minor
+	"05 - Amr Diab - Waadtak.mp3": [0, 3, 31],            # C minor, tuned +31c
+	"06 - Omry Maak.mp3": [4, 3, -3],                     # E minor
+	"07 - Tame Impala - Borderline.mp3": [7, 3, -1],      # G minor
+	"08 - Travis Scott - Skeletons.mp3": [7, 3, 4],       # G minor
+	"09 - CeeLo Green - Bright Lights Bigger City.mp3": [11, 7, -2],  # B (5th)
+	"10 - Tamally Maak.mp3": [0, 3, 1],                   # C minor
+	"11 - Jorge Ben Jor - Take It Easy My Brother Charles.mp3": [8, 3, 41],  # G# minor, +41c
+	"12 - Genie In a Bottle.mp3": [5, 3, -1],             # F minor
+	"13 - Rich Girl - Desert Mashup.mp3": [10, 4, 3],     # A# major
+	"14 - A Whole New World (Arabic Cover).mp3": [11, 4, -1],  # B major
+	"15 - Amr Diab - Kan Tayeb.mp3": [9, 4, -2],          # A major
 }
 const TRIMS := {
-	"03 - Amr Diab - Ana Ayesh.mp3": [0.38, 225.11],
-	"04 - Amr Diab - Waadtak.mp3": [2.43, 225.14],
-	"05 - Omry Maak.mp3": [0.26, 324.90],
-	"06 - Tame Impala - Borderline.mp3": [0.35, 236.09],
-	"07 - Travis Scott - Skeletons.mp3": [0.70, 145.98],
-	"08 - CeeLo Green - Bright Lights Bigger City.mp3": [0.22, 217.70],
-	"09 - Tamally Maak.mp3": [0.46, 268.46],
-	"10 - Jorge Ben Jor - Take It Easy My Brother Charles.mp3": [0.22, 154.75],
-	"11 - Genie In a Bottle.mp3": [0.97, 217.37],
-	"14 - Amr Diab - Kan Tayeb.mp3": [0.59, 317.91],
-	"01 - nancy ajram freestyle.mp3": [0.0, 98.84],
-	"02 - Bad Girls.mp3": [0.0, 227.38],
-	"12 - Rich Girl - Desert Mashup.mp3": [0.0, 141.60],
-	"13 - A Whole New World (Arabic Cover).mp3": [0.0, 155.66],
+	"01 - Amr Diab - Khalik Maaya ｜ عمرو دياب - خليك معايا.mp3": [0.0, 229.88],
+	"04 - Amr Diab - Ana Ayesh.mp3": [0.38, 225.11],
+	"05 - Amr Diab - Waadtak.mp3": [2.43, 225.14],
+	"06 - Omry Maak.mp3": [0.26, 324.90],
+	"07 - Tame Impala - Borderline.mp3": [0.35, 236.09],
+	"08 - Travis Scott - Skeletons.mp3": [0.70, 145.98],
+	"09 - CeeLo Green - Bright Lights Bigger City.mp3": [0.22, 217.70],
+	"10 - Tamally Maak.mp3": [0.46, 268.46],
+	"11 - Jorge Ben Jor - Take It Easy My Brother Charles.mp3": [0.22, 154.75],
+	"12 - Genie In a Bottle.mp3": [0.97, 217.37],
+	"15 - Amr Diab - Kan Tayeb.mp3": [0.59, 317.91],
+	"02 - nancy ajram freestyle.mp3": [0.0, 98.84],
+	"03 - Bad Girls.mp3": [0.0, 227.38],
+	"13 - Rich Girl - Desert Mashup.mp3": [0.0, 141.60],
+	"14 - A Whole New World (Arabic Cover).mp3": [0.0, 155.66],
 }
 
 var tracks: Array[Dictionary] = []   # {title, path, user}
@@ -86,6 +88,7 @@ var _zoom := 1.0
 
 
 func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS   # keeps playing behind the song list (game paused)
 	_setup_bus()
 	for i in 2:
 		var p := AudioStreamPlayer.new()
@@ -132,6 +135,17 @@ func next() -> void:
 		return
 	_pick_next()
 	_change_track()
+
+
+## Play track i from the list (switches the radio on if it was off).
+func play_index(i: int) -> void:
+	if not has_tracks():
+		return
+	index = clampi(i, 0, tracks.size() - 1)
+	if on:
+		_play_current()
+	else:
+		set_on(true)
 
 
 func _pick_next() -> void:

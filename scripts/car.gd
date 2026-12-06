@@ -73,13 +73,10 @@ var _force_h := TIRE_FORCE_HEIGHT
 var _pivots: Array[Node3D] = []
 var _spinners: Array[Node3D] = []
 var _shadow: MeshInstance3D
-# LED underglow (every car, in its paint colour): additive glow decal on the ground + LED strips.
-var _glow: MeshInstance3D
-var _glow_mat: StandardMaterial3D
-var _led_root: Node3D
-var _led_mat: StandardMaterial3D
-var _glow_kind = null      # null, a Color, or "police"
-var _glow_t := 0.0
+# Where this model's wheels sit (car space, hub height at rest) and how far below the physics
+# hub its smaller tyres put their centre.
+var _wheel_pos := WHEEL_OFFSETS.duplicate()
+var _hub_drop := 0.0
 # Cockpit (first-person) view
 var cockpit_camera: Camera3D
 var horn: Horn
@@ -93,15 +90,15 @@ var _cockpit_fov := 72.0
 var _cockpit: Node3D
 var windshield: Windshield
 # Working rear-view mirror: a second camera renders the view behind into the mirror glass.
-const MIRROR_POS := Vector3(0, 1.24, -0.725)      # cockpit-local centre of the mirror glass
+var _mirror_pos := Vector3(0, 0.44, -0.3)       # cockpit-local centre of the mirror glass (per model)
 const MIRROR_SIZE := Vector2(0.24, 0.055)
 const MIRROR_HIDDEN_LAYER := 2                    # render layer the mirror camera skips (front seat backs)
 var _mirror: Node3D
 var _mirror_vp: SubViewport
 var _mirror_cam: Camera3D
 var _wheel_spin: Node3D
-var _speedo_needle: Node3D
-var _rpm_needle: Node3D
+var _column: Node3D              # steering column pivot: the model's wheel spins in it
+var _stack: Node3D               # aftermarket stereo and switches hung under the dash
 var _beads: Node3D
 var _hands: Node3D
 # Honk animation: the right hand leaves the rim to press the horn pad, which sinks and lights up.
@@ -124,19 +121,48 @@ var _fidget_len := 0.0
 var _fidget_wait := 10.0         # s until the next one
 var _fidget_last := ""
 var _fidget_btn := 0             # which button gets pressed this time
+var _fidget_reach := 0.0         # how far the hand is off the wheel (0..1), last frame
+var _fidget_target := Vector3.ZERO   # smoothed palm target, so switching targets doesn't snap
+var _fidget_snap := true
+# Stereo: changing the music (E/Q/M/[ ]) sends the right hand to the radio on the centre stack
+# to press seek / push or turn the knob, and the radio screen reacts.
+const RADIO_REACH := 0.2         # s, quicker than an idle fidget: the player asked for it
+const RADIO_HOLD := 0.45
+const RADIO_SCREEN_POS := Vector3(0.08, 0.67, -0.425)
+const RADIO_SCREEN_W := 0.24
+const RADIO_ON_COL := Color(0.25, 0.55, 0.45)
+const RADIO_OFF_COL := Color(0.05, 0.08, 0.07)
+const RADIO_LIT_COL := Color(0.75, 1.0, 0.85)
+var _radio_ctrls := {}           # "prev"/"next"/"knob" -> Node3D on the centre stack
+var _radio_ctrl := "next"        # which one this press goes to
+var _radio_twist := 0.0          # +1 / -1: wrist turns the knob up / down during the press (0 = plain push)
+var _radio_knob: Node3D
+var _knob_spin := 0.0
+var _knob_spin_to := 0.0
+var _radio_screen_mat: ShaderMaterial
+var _radio_marquee: MeshInstance3D
+var _radio_vol_bar: MeshInstance3D
+var _radio_on := false
+var _radio_flash := 0.0          # 1 right after a track change, fades out
+var _radio_scroll := 0.0
+var _radio_vol_show := 0.0       # s left showing the volume bar
+var _radio_vol := 0.7
+var _radio_vol_disp := 0.7       # animated bar width, eases toward _radio_vol
 const FIDGET_GAP := Vector2(12.0, 30.0)    # s of normal driving between fidgets
-var _exterior_glass: Array[MeshInstance3D] = []
+var _model_glass: Array = []    # the model's own windows: dark from outside, hidden from inside
 var _bead_swing := 0.0
 var _lat_vel_prev := 0.0
 var _look_yaw := 0.0
 var _look_pitch := 0.0
 var _reset_to = null
+var _reset_yaw := NAN
 # Body / model selection
 var input_enabled := true
 var model_index := 0
-var _jeep_body: Node3D
 var _wheels_root: Node3D
-var _model_body: MeshInstance3D
+var _model_body: Node3D
+var _model_wheel: MeshInstance3D  # the model's steering wheel, in the column
+var _build_parent: Node3D        # where _ipart / _icyl put new cockpit pieces
 var _collision: CollisionShape3D
 var _box: BoxShape3D
 
@@ -146,14 +172,13 @@ func _ready() -> void:
 	center_of_mass_mode = RigidBody3D.CENTER_OF_MASS_MODE_CUSTOM
 	center_of_mass = Vector3(0, COM_HEIGHT, 0.05)
 	can_sleep = false
+	collision_mask = 1 | 16          # ground and buildings, plus city traffic (layer 5)
 	angular_damp = 1.2
 	continuous_cd = true
 	_collision = CollisionShape3D.new()
 	_box = BoxShape3D.new()
 	_collision.shape = _box
 	add_child(_collision)
-	_jeep_body = Node3D.new()
-	add_child(_jeep_body)
 	_wheels_root = Node3D.new()
 	add_child(_wheels_root)
 	_build_visuals()
@@ -175,23 +200,35 @@ func _ready() -> void:
 	set_model(model_index)
 
 
-## 0 = the white jeep; 1+ = cars from the PS2 car pack (their wheels are part of the mesh).
+## The drivable muscle cars (CarModels.PLAYER): body and interior, spinning wheels, and the
+## cockpit pieces (steering wheel, mirror, stereo, glass) fitted to that model's cabin.
 func set_model(index: int) -> void:
-	model_index = index
+	model_index = clampi(index, 0, CarModels.PLAYER.size() - 1)
 	if _model_body:
 		_model_body.queue_free()
-		_model_body = null
-	var size := Vector3(1.9, 2.25, 4.5)   # jeep: width, height above ground, length
-	var is_jeep := index == 0
-	_jeep_body.visible = is_jeep
-	_wheels_root.visible = is_jeep
-	if not is_jeep:
-		var built := CarModels.build(index)
-		_model_body = built["node"]
-		add_child(_model_body)
-		_model_body.visible = not _cockpit.visible
-		size = built["size"]
-	_build_underglow(size)
+	if _model_wheel:
+		_model_wheel.queue_free()
+	for sp in _spinners:
+		for c in sp.get_children():
+			c.queue_free()
+	var built := CarModels.build_player(model_index)
+	_model_body = built["body"]
+	add_child(_model_body)
+	_model_glass = built["glass"]
+	for seat in built["seats"]:
+		(seat as MeshInstance3D).layers = MIRROR_HIDDEN_LAYER
+	# Wheels: the model's own, spinning and steering on the suspension.
+	_hub_drop = WHEEL_RADIUS - float(built["wheel_radius"])
+	for i in 4:
+		var w: Dictionary = built["wheels"][i]
+		var hub: Vector3 = w["hub"]
+		_wheel_pos[i] = Vector3(hub.x, 0.0, hub.z)
+		var mi := MeshInstance3D.new()
+		mi.mesh = w["mesh"]
+		mi.transform = w["xform"]
+		mi.material_override = w["material"]
+		_spinners[i].add_child(mi)
+	var size: Vector3 = built["size"]
 	rocket.fit(size, CarModels.GROUND_Y)
 	# Plow: covers the car's footprint from just above the ground up to the main collision box.
 	_plow_shape.size = Vector3(size.x * 0.95, 0.62, size.z * 0.98)
@@ -201,20 +238,18 @@ func set_model(index: int) -> void:
 	var bottom := CarModels.GROUND_Y + 0.68
 	_box.size = Vector3(size.x * 0.95, maxf(top - bottom, 0.4), size.z * 0.95)
 	_collision.position.y = (top + bottom) * 0.5
-	# Sit the cockpit (and driver's eye) just under this car's roof.
-	var offset := (top - 0.22) - (DRIVER_EYE.y + 0.0)
-	offset = minf(offset, 0.0)
-	_cockpit.position.y = offset
-	cockpit_camera.position = DRIVER_EYE + Vector3(0, offset, 0)
+	_fit_cockpit(built)
+	set_cockpit_view(_cockpit.visible)
 
 
-func request_reset(pos: Vector3) -> void:
+func request_reset(pos: Vector3, yaw := NAN) -> void:
 	_reset_to = pos
+	_reset_yaw = yaw
 
 
 func _integrate_forces(state: PhysicsDirectBodyState3D) -> void:
 	if _reset_to != null:
-		var yaw := global_rotation.y
+		var yaw := global_rotation.y if is_nan(_reset_yaw) else _reset_yaw
 		state.transform = Transform3D(Basis(Vector3.UP, yaw), _reset_to)
 		state.linear_velocity = Vector3.ZERO
 		state.angular_velocity = Vector3.ZERO
@@ -378,24 +413,17 @@ func _physics_process(delta: float) -> void:
 	if over > 0.0 and grounded > 0:
 		var roll_rate := angular_velocity.dot(fwd)
 		apply_torque(fwd * (signf(roll) * over * ROLL_RESCUE_STRENGTH - roll_rate * 4000.0))
-	var gp := global_position
-	var ground_h: float = terrain.height_at(gp.x, gp.z) if terrain else gp.y - 1.0
-	rocket.step(delta, grounded, steer_in, throttle, ground_h)
+	rocket.step(delta, grounded)
 	apply_central_force(-linear_velocity * speed * AIR_DRAG)
 	_update_shadow()
 
 
 func set_cockpit_view(on: bool) -> void:
 	_cockpit.visible = on
-	# The LED strips sit under the floor pan; on low cars the lowered cabin floor would end up
-	# below them and they'd glow inside the car.
-	if _led_root:
-		_led_root.visible = not on
-	for g in _exterior_glass:
+	rocket.inside = on
+	# From inside, the cockpit's dusty glass panes stand in for the model's dark windows.
+	for g in _model_glass:
 		g.visible = not on
-	if _model_body:
-		# From inside, the pack model's own windows/roof would block the view.
-		_model_body.visible = not on
 	if on:
 		cockpit_camera.make_current()
 
@@ -405,19 +433,8 @@ func _process(delta: float) -> void:
 		_update_cockpit(delta)
 	_update_glass(delta)
 	_update_mirror()
-	if _glow_kind != null:
-		_glow_t += delta
-		var c: Color
-		if _glow_kind is String:
-			c = Color(0.15, 0.35, 1.0) if fmod(_glow_t, 0.5) < 0.25 else Color(0.9, 0.95, 1.0)
-		else:
-			c = _glow_kind
-		_led_mat.albedo_color = c
-		# Additive glow: red/orange barely shows on the red sunset sand, so warm colours get a boost.
-		var boost := 1.0 + 0.6 * clampf(c.r - maxf(c.g, c.b), 0.0, 1.0)
-		_glow_mat.albedo_color = Color(c.r * boost, c.g * boost, c.b * boost, 0.85 + 0.12 * sin(_glow_t * 3.0))
 	for i in 4:
-		_pivots[i].position = WHEEL_OFFSETS[i] + Vector3(0, -_wheel_len[i], 0)
+		_pivots[i].position = _wheel_pos[i] + Vector3(0, -_wheel_len[i] - _hub_drop, 0)
 		if i < 2:
 			_pivots[i].rotation.y = _steer
 		_spinners[i].rotation.x -= _wheel_spin_speed[i] * delta
@@ -433,78 +450,23 @@ func _update_shadow() -> void:
 			nsum += wheel_normal[i]
 			count += 1
 	_shadow.visible = count > 0
-	# Hidden from the cockpit: on low cars the lowered cabin floor sits just above the ground
-	# glow and it would bleed through the floor.
-	_glow.visible = count > 0 and _glow_kind != null and not _cockpit.visible
 	if count == 0:
 		return
 	var n := (nsum / count).normalized()
 	var f := -global_transform.basis.z
 	f = (f - n * f.dot(n)).normalized()
 	_shadow.global_transform = Transform3D(Basis.looking_at(f, n), sum / count + n * 0.06)
-	if _glow_kind != null:
-		_glow.global_transform = Transform3D(Basis.looking_at(f, n), sum / count + n * 0.09)
 
 
+## Wheel pivots (steer) and spinners (roll) that the model's wheels are put into, and the
+## blob shadow under the car.
 func _build_visuals() -> void:
-	# Boxy white desert 4x4, after assets/design-references/white-jeep.png
-	var paint := Color(0.96, 0.96, 0.95)
-	var glass := Color(0.07, 0.09, 0.12)
-	var dark := Color(0.08, 0.08, 0.09)
-	var chrome := Color(0.72, 0.73, 0.75)
-	_part(Vector3(1.9, 0.86, 4.4), Vector3(0, 0.3, 0), paint)              # main body
-	_part(Vector3(1.84, 0.64, 3.05), Vector3(0, 1.05, 0.65), paint)        # cabin (wagon roof)
-	_part(Vector3(1.76, 0.05, 2.9), Vector3(0, 1.39, 0.65), Color(0.85, 0.84, 0.8))  # roof panel
-	_exterior_glass.append(_part(Vector3(1.62, 0.48, 0.06), Vector3(0, 1.05, -0.86), glass))   # windshield
-	_exterior_glass.append(_part(Vector3(1.4, 0.4, 0.04), Vector3(0, 1.07, 2.19), glass))      # rear window
-	for z in [-0.35, 0.65, 1.65]:
-		_exterior_glass.append(_part(Vector3(1.87, 0.42, 0.82), Vector3(0, 1.07, z), glass))   # side windows
-	_part(Vector3(1.86, 0.06, 1.25), Vector3(0, 0.76, -1.55), Color(0.88, 0.87, 0.83))  # hood crease
-	# Front end: vertical-bar grille, round lamps in square bezels, corner indicators
-	_part(Vector3(0.86, 0.36, 0.06), Vector3(0, 0.45, -2.21), dark)
-	for k in 7:
-		_part(Vector3(0.04, 0.34, 0.04), Vector3(-0.36 + k * 0.12, 0.45, -2.24), chrome)
-	for s in [-1.0, 1.0]:
-		_part(Vector3(0.34, 0.32, 0.05), Vector3(s * 0.64, 0.46, -2.22), chrome)
-		_cyl(0.12, 0.04, Vector3(s * 0.64, 0.46, -2.25), Color(1.0, 0.96, 0.8), Vector3(PI * 0.5, 0, 0), 8)
-		_part(Vector3(0.12, 0.12, 0.05), Vector3(s * 0.88, 0.62, -2.21), Color(1.0, 0.55, 0.1))   # indicator
-		_part(Vector3(0.1, 0.34, 0.05), Vector3(s * 0.86, 0.55, 2.21), Color(0.85, 0.08, 0.05))   # taillight
-		_part(Vector3(0.1, 0.12, 0.16), Vector3(s * 1.0, 0.98, -0.72), dark)                     # mirror
-		_part(Vector3(0.12, 0.06, 1.7), Vector3(s * 0.98, -0.1, -0.05), dark)                     # side step
-		for wz in [WHEEL_OFFSETS[0].z, WHEEL_OFFSETS[2].z]:
-			_part(Vector3(0.1, 0.12, 1.05), Vector3(s * 0.97, 0.36, wz), Color(0.8, 0.79, 0.76))   # fender lip
-	_part(Vector3(2.0, 0.2, 0.22), Vector3(0, 0.0, -2.28), chrome)        # front bumper
-	_part(Vector3(2.0, 0.2, 0.2), Vector3(0, 0.0, 2.26), chrome)          # rear bumper
-	# Spare wheel on the rear door
-	_cyl(0.4, 0.26, Vector3(0, 0.55, 2.34), dark, Vector3(PI * 0.5, 0, 0), 10)
-	_cyl(0.22, 0.28, Vector3(0, 0.55, 2.34), paint, Vector3(PI * 0.5, 0, 0), 6)
-
-	var tire := CylinderMesh.new()
-	tire.top_radius = WHEEL_RADIUS
-	tire.bottom_radius = WHEEL_RADIUS
-	tire.height = 0.32
-	tire.radial_segments = 10
-	tire.rings = 1
-	var rim := CylinderMesh.new()
-	rim.top_radius = 0.24
-	rim.bottom_radius = 0.24
-	rim.height = 0.34
-	rim.radial_segments = 6
-	rim.rings = 1
-	var tire_mat := PS2.material(dark)
-	var rim_mat := PS2.material(Color(0.9, 0.9, 0.88))   # white steel wheels
 	for i in 4:
 		var pivot := Node3D.new()
 		pivot.position = WHEEL_OFFSETS[i] + Vector3(0, -REST_LENGTH, 0)
 		_wheels_root.add_child(pivot)
 		var spinner := Node3D.new()
 		pivot.add_child(spinner)
-		for pair in [[tire, tire_mat], [rim, rim_mat]]:
-			var mi := MeshInstance3D.new()
-			mi.mesh = pair[0]
-			mi.material_override = pair[1]
-			mi.rotation.z = PI * 0.5
-			spinner.add_child(mi)
 		_pivots.append(pivot)
 		_spinners.append(spinner)
 
@@ -523,67 +485,37 @@ func _build_visuals() -> void:
 	add_child(_shadow)
 
 
-func _part(size: Vector3, pos: Vector3, col: Color) -> MeshInstance3D:
-	var mi := MeshInstance3D.new()
-	var bm := BoxMesh.new()
-	bm.size = size
-	mi.mesh = bm
-	mi.position = pos
-	mi.material_override = PS2.material(col)
-	_jeep_body.add_child(mi)
-	return mi
-
-
-func _cyl(radius: float, length: float, pos: Vector3, col: Color, rot: Vector3, segments: int) -> void:
-	var mi := MeshInstance3D.new()
-	var cm := CylinderMesh.new()
-	cm.top_radius = radius
-	cm.bottom_radius = radius
-	cm.height = length
-	cm.radial_segments = segments
-	cm.rings = 1
-	mi.mesh = cm
-	mi.position = pos
-	mi.rotation = rot
-	mi.material_override = PS2.material(col)
-	_jeep_body.add_child(mi)
-
-
 # --- Cockpit ------------------------------------------------------------------
-# Left-hand drive. From inside, the body boxes' faces are back-face culled, so the
-# glass "disappears" and only this interior shell is drawn.
+# Left-hand drive. The cabin itself is the model's interior (CarModels.build_player); this adds
+# the driver's hands, the horn pad, the rear-view mirror with its prayer beads, the gear stick,
+# an aftermarket stereo under the dash and the dusty glass, all fitted per model in _fit_cockpit.
+# Pieces are built in the old cockpit layout and moved into place.
 
-const DRIVER_EYE := Vector3(-0.42, 1.2, 0.22)
+var _eye := Vector3(-0.36, 0.29, 0.09)   # driver's eye, car space (per model)
+# Where the stereo block was laid out (its top-front edge), before it is hung under the dash.
+const STACK_TOP_FRONT := Vector3(0.08, 0.87, -0.43)
 
 
 func _build_cockpit() -> void:
 	_cockpit = Node3D.new()
 	_cockpit.visible = false
 	add_child(_cockpit)
+	_build_parent = _cockpit
 	var trim := Color(0.14, 0.14, 0.15)
-	var dash := Color(0.2, 0.19, 0.18)
-	var liner := Color(0.62, 0.6, 0.55)
 
-	_ipart(Vector3(1.76, 0.2, 0.42), Vector3(0, 0.79, -0.64), dash)          # dashboard
-	_ipart(Vector3(1.76, 0.03, 0.12), Vector3(0, 0.9, -0.8), trim)            # dash top / defrost strip
-	_ipart(Vector3(0.46, 0.08, 0.2), Vector3(-0.42, 0.93, -0.58), trim)         # gauge hood
-	_ipart(Vector3(0.36, 0.3, 0.1), Vector3(0.08, 0.72, -0.48), trim)         # centre stack
+	# Aftermarket stereo + switch panel, laid out as a block and hung under the dash later.
+	_stack = Node3D.new()
+	_cockpit.add_child(_stack)
+	_build_parent = _stack
+	_ipart(Vector3(0.36, 0.3, 0.1), Vector3(0.08, 0.72, -0.48), trim)
 	for k in 3:
-		_buttons.append(_ipart(Vector3(0.06, 0.03, 0.02), Vector3(-0.02 + k * 0.1, 0.8, -0.425), Color(0.9, 0.5, 0.15)))  # buttons
-	_ipart(Vector3(0.24, 0.1, 0.02), Vector3(0.08, 0.67, -0.425), Color(0.25, 0.55, 0.45))               # radio screen
-	_ipart(Vector3(0.6, 0.12, 0.3), Vector3(0.45, 0.76, -0.52), dash)          # glovebox
-	_ipart(Vector3(1.8, 0.04, 1.3), Vector3(0, 1.36, -0.15), liner)            # headliner
-	_ipart(Vector3(1.8, 0.1, 0.1), Vector3(0, 1.31, -0.86), trim)              # windshield header
-	for sx in [-1.0, 1.0]:
-		var pillar := _ipart(Vector3(0.09, 0.56, 0.09), Vector3(sx * 0.86, 1.06, -0.84), trim)  # A-pillar
-		pillar.rotation.z = sx * 0.12
-		_ipart(Vector3(0.05, 0.28, 1.6), Vector3(sx * 0.9, 0.8, -0.05), dash)   # door panel
-		_ipart(Vector3(0.06, 0.04, 1.6), Vector3(sx * 0.9, 0.95, -0.05), trim)  # window sill
+		_buttons.append(_ipart(Vector3(0.06, 0.03, 0.02), Vector3(-0.02 + k * 0.1, 0.8, -0.425), Color(0.9, 0.5, 0.15)))
+	_build_radio()
+	_build_parent = _cockpit
+
 	# Rear-view mirror + prayer beads hanging from it
-	_ipart(Vector3(0.03, 0.06, 0.03), Vector3(0, 1.3, -0.74), trim)
 	_build_mirror(trim)
 	_beads = Node3D.new()
-	_beads.position = Vector3(0, 1.2, -0.73)
 	_cockpit.add_child(_beads)
 	for k in 7:
 		var bead := MeshInstance3D.new()
@@ -594,76 +526,43 @@ func _build_cockpit() -> void:
 		bead.material_override = PS2.material(Color(0.1, 0.45, 0.35) if k < 6 else Color(0.85, 0.7, 0.3))
 		_beads.add_child(bead)
 
-	# Gauges
-	for g in [[-0.52, true], [-0.32, false]]:
-		_icyl(0.075, 0.02, Vector3(g[0], 0.87, -0.49), Color(0.08, 0.08, 0.09), Vector3(PI * 0.5, 0, 0), 10)
-		_icyl(0.068, 0.022, Vector3(g[0], 0.87, -0.488), Color(0.85, 0.83, 0.78), Vector3(PI * 0.5, 0, 0), 10)
-		var needle_pivot := Node3D.new()
-		needle_pivot.position = Vector3(g[0], 0.87, -0.475)
-		_cockpit.add_child(needle_pivot)
-		var needle := MeshInstance3D.new()
-		var nm := BoxMesh.new()
-		nm.size = Vector3(0.008, 0.06, 0.004)
-		needle.mesh = nm
-		needle.position.y = 0.025
-		needle.material_override = PS2.material(Color(0.9, 0.12, 0.08))
-		needle_pivot.add_child(needle)
-		if g[1]:
-			_speedo_needle = needle_pivot
-		else:
-			_rpm_needle = needle_pivot
+	# Gear stick on a pivot at its base so the driver can knock it through the gears.
+	_gear_stick = Node3D.new()
+	_cockpit.add_child(_gear_stick)
+	_ipart(Vector3(0.03, 0.18, 0.03), Vector3(0, 0.09, 0), trim).reparent(_gear_stick, false)
+	_gear_knob = _ipart(Vector3(0.06, 0.06, 0.06), Vector3(0, 0.19, 0), Color(0.4, 0.24, 0.12))
+	_gear_knob.reparent(_gear_stick, false)
 
-	# Steering wheel (tilted toward the driver), with hands in white thobe sleeves.
-	var column := Node3D.new()
-	column.position = Vector3(-0.42, 0.86, -0.34)
-	column.rotation.x = deg_to_rad(-22)
-	_cockpit.add_child(column)
-	var col_mesh := _icyl(0.035, 0.18, Vector3(0, 0, -0.1), trim, Vector3(PI * 0.5, 0, 0), 6)
-	col_mesh.reparent(column, false)
+	# Steering column: the model's wheel goes into _wheel_spin (see _fit_cockpit).
+	_column = Node3D.new()
+	_cockpit.add_child(_column)
 	_wheel_spin = Node3D.new()
-	column.add_child(_wheel_spin)
-	var rim := MeshInstance3D.new()
-	var torus := TorusMesh.new()
-	torus.inner_radius = 0.155
-	torus.outer_radius = 0.19
-	torus.rings = 14
-	torus.ring_segments = 4
-	rim.mesh = torus
-	rim.rotation.x = PI * 0.5
-	rim.material_override = PS2.material(Color(0.07, 0.07, 0.08))
-	_wheel_spin.add_child(rim)
-	for spoke in [[Vector3(0.3, 0.035, 0.02), Vector3(0, 0, 0)], [Vector3(0.035, 0.16, 0.02), Vector3(0, -0.08, 0)]]:
-		var sp := MeshInstance3D.new()
-		var sb := BoxMesh.new()
-		sb.size = spoke[0]
-		sp.mesh = sb
-		sp.position = spoke[1]
-		sp.material_override = PS2.material(Color(0.12, 0.12, 0.13))
-		_wheel_spin.add_child(sp)
+	_column.add_child(_wheel_spin)
 	var hub := MeshInstance3D.new()
 	var hc := CylinderMesh.new()
-	hc.top_radius = 0.06
-	hc.bottom_radius = 0.06
-	hc.height = 0.04
+	hc.top_radius = 0.05
+	hc.bottom_radius = 0.05
+	hc.height = 0.03
 	hc.radial_segments = 6
 	hub.mesh = hc
 	hub.rotation.x = PI * 0.5
 	hub.material_override = PS2.material(Color(0.16, 0.16, 0.17))
 	# Horn pad on the hub: a raised cap with a little trumpet icon that lights when honking.
 	_horn_pad = Node3D.new()
+	_horn_pad.position.z = 0.03
 	_wheel_spin.add_child(_horn_pad)
 	_horn_pad.add_child(hub)
 	var cap := MeshInstance3D.new()
 	var cap_mesh := BoxMesh.new()
-	cap_mesh.size = Vector3(0.1, 0.075, 0.02)
+	cap_mesh.size = Vector3(0.09, 0.065, 0.02)
 	cap.mesh = cap_mesh
-	cap.position = Vector3(0, 0, 0.025)
+	cap.position = Vector3(0, 0, 0.02)
 	cap.material_override = PS2.material(Color(0.1, 0.1, 0.11))
 	_horn_pad.add_child(cap)
 	_horn_icon_mat = PS2.material(Color(0.35, 0.3, 0.2))
-	for part in [[Vector3(0.02, 0.022, 0.006), Vector3(-0.022, 0, 0.037)],    # trumpet body
-			[Vector3(0.014, 0.04, 0.006), Vector3(0.0, 0, 0.037)],           # flared bell
-			[Vector3(0.006, 0.05, 0.006), Vector3(0.018, 0, 0.037)]]:        # sound line
+	for part in [[Vector3(0.02, 0.022, 0.006), Vector3(-0.022, 0, 0.032)],    # trumpet body
+			[Vector3(0.014, 0.04, 0.006), Vector3(0.0, 0, 0.032)],           # flared bell
+			[Vector3(0.006, 0.05, 0.006), Vector3(0.018, 0, 0.032)]]:        # sound line
 		var icon := MeshInstance3D.new()
 		var ib := BoxMesh.new()
 		ib.size = part[0]
@@ -675,7 +574,8 @@ func _build_cockpit() -> void:
 	var thobe := PS2.material(Color(0.95, 0.95, 0.93))
 	# Hands follow the wheel only partly so the arms don't swing through the cabin.
 	_hands = Node3D.new()
-	column.add_child(_hands)
+	_hands.scale = Vector3.ONE * 0.8      # sized for the muscle car's slimmer wheel
+	_column.add_child(_hands)
 	for sx in [-1.0, 1.0]:
 		var hand := Node3D.new()
 		hand.position = Vector3(sx * 0.165, 0.05, 0.03)
@@ -695,17 +595,44 @@ func _build_cockpit() -> void:
 			m.material_override = part[2]
 			hand.add_child(m)
 
-	_build_cabin(trim, dash, liner)
-	windshield = Windshield.new()
-	_cockpit.add_child(windshield)
-
 	cockpit_camera = Camera3D.new()
-	cockpit_camera.position = DRIVER_EYE
+	cockpit_camera.position = _eye
 	cockpit_camera.rotation.x = deg_to_rad(-6)
 	cockpit_camera.fov = 72.0
 	cockpit_camera.near = 0.04
 	cockpit_camera.far = 5000.0
 	add_child(cockpit_camera)
+
+
+## Fit the driver's pieces to this model's cabin: eye, steering wheel and column, mirror and
+## beads, the stereo under the dash, gear stick on the tunnel, and the glass dust panes.
+func _fit_cockpit(built: Dictionary) -> void:
+	var a: Dictionary = built["anchors"]
+	_eye = a["eye"]
+	cockpit_camera.position = _eye
+	# Column: origin at the rim centre, local +Z toward the driver, tilted like the model's wheel.
+	_column.transform = Transform3D(Basis(Vector3.RIGHT, a["wheel_tilt"]), a["wheel_centre"])
+	var sw: Dictionary = built["steering"]
+	_model_wheel = MeshInstance3D.new()
+	_model_wheel.mesh = sw["mesh"]
+	_model_wheel.material_override = sw["material"]
+	_model_wheel.transform = _column.transform.affine_inverse() * (sw["xform"] as Transform3D)
+	_wheel_spin.add_child(_model_wheel)
+	# Mirror under the top of the windshield, angled to bounce the driver's view out the back.
+	_mirror_pos = a["mirror"]
+	_aim_mirror()
+	_beads.position = _mirror_pos + Vector3(0, -0.04, 0.005)
+	# Stereo: hang the block's top-front edge from the dash's lower edge, just right of centre.
+	var face: Vector3 = a["dash_face"]
+	_stack.position = Vector3(face.x + 0.02, face.y - 0.01, face.z + 0.02) - STACK_TOP_FRONT
+	# Gear stick on the transmission tunnel, between the front seats.
+	_gear_stick.position = Vector3(0.0, float(a["floor_y"]) + 0.12, _eye.z - 0.45)
+	# Glass: rebuilt for this model's windows.
+	if windshield:
+		windshield.queue_free()
+	windshield = Windshield.new()
+	windshield.panes = built["panes"]
+	_cockpit.add_child(windshield)
 
 
 ## Honk: the right hand slides from the rim to the middle of the wheel and thumps the horn pad,
@@ -753,7 +680,9 @@ func _update_glass(delta: float) -> void:
 ## Idle fidgets for the in-car view. Runs after _animate_honk (which puts the hand on the rim
 ## or the horn pad) and, while a fidget plays, takes the right hand off the wheel instead.
 func _animate_fidget(delta: float) -> void:
-	var busy := horn.is_honking() or _honk > 0.01 or absf(_steer) > 0.25 or is_drifting or not input_enabled
+	var busy := horn.is_honking() or _honk > 0.01 or not input_enabled
+	if _fidget != "radio":
+		busy = busy or absf(_steer) > 0.25 or is_drifting
 	if _fidget == "":
 		_fidget_wait -= delta
 		if _fidget_wait <= 0.0 and not busy:
@@ -763,19 +692,23 @@ func _animate_fidget(delta: float) -> void:
 			_fidget_t = 0.0
 			_fidget_len = {"gear": 1.6, "buttons": 1.4, "mirror": 1.8, "beads": 1.3}[_fidget]
 			_fidget_btn = randi() % 3
+			_fidget_snap = true
 		elif _fidget_wait <= 0.0:
 			_fidget_wait = 1.0                       # busy: try again shortly
 		return
 	_fidget_t += delta
 	# Cut the fidget short (hand back to the wheel) if the player needs it.
-	if busy and _fidget_t < _fidget_len - FIDGET_REACH:
-		_fidget_t = _fidget_len - FIDGET_REACH
+	var rt := RADIO_REACH if _fidget == "radio" else FIDGET_REACH
+	if busy and _fidget_t < _fidget_len - rt:
+		_fidget_t = _fidget_len - rt
 	var t := _fidget_t
-	var hold := t - FIDGET_REACH                      # time spent at the target
-	var act_len := _fidget_len - 2.0 * FIDGET_REACH
-	var reach := smoothstep(0.0, FIDGET_REACH, t) * (1.0 - smoothstep(_fidget_len - FIDGET_REACH, _fidget_len, t))
+	var hold := t - rt                                # time spent at the target
+	var act_len := _fidget_len - 2.0 * rt
+	var reach := smoothstep(0.0, rt, t) * (1.0 - smoothstep(_fidget_len - rt, _fidget_len, t))
+	_fidget_reach = reach
 	var target := Vector3.ZERO                        # cockpit-local point for the palm
 	var press := 0.0
+	var roll := 0.0                                   # wrist twist (hand's local Y)
 	match _fidget:
 		"gear":
 			# One shift: knock the stick forward into the next gear.
@@ -789,7 +722,7 @@ func _animate_fidget(delta: float) -> void:
 			var which: int = _fidget_btn
 			var b := _buttons[which]
 			press = smoothstep(0.25, 0.4, k) * (1.0 - smoothstep(0.65, 0.8, k)) * reach
-			target = b.position + Vector3(0, 0.01, 0.05 - 0.035 * press)
+			target = _stack.position + b.position + Vector3(0, 0.01, 0.05 - 0.035 * press)
 			for i in _buttons.size():
 				var lit := press if i == which else 0.0
 				_buttons[i].position.z = -0.425 - 0.008 * lit
@@ -800,36 +733,161 @@ func _animate_fidget(delta: float) -> void:
 			# One adjustment: nudge it over and settle it back (a single smooth push).
 			var wiggle := sin(k * PI) * 0.06 * reach
 			_mirror.basis = _mirror_base.rotated(Vector3.UP, wiggle).rotated(Vector3.RIGHT, wiggle * 0.4)
-			target = MIRROR_POS + Vector3(0.1, -0.02, 0.06)
+			target = _mirror_pos + Vector3(0.1, -0.02, 0.06)
 		"beads":
 			target = _beads.position + Vector3(0.04, -0.08, 0.06)
 			if hold > 0.0 and hold < delta * 1.5:
 				_bead_swing = 0.7                         # flick!
+		"radio":
+			# Jab a seek button, or push / twist the knob. Repeat presses restart the hold.
+			var k := clampf(hold / act_len, 0.0, 1.0)
+			press = smoothstep(0.1, 0.3, k) * (1.0 - smoothstep(0.6, 0.9, k)) * reach
+			var c: Node3D = _radio_ctrls[_radio_ctrl]
+			if _radio_ctrl == "knob" and _radio_twist != 0.0:
+				# Grip the knob and turn it: the hand rests on it, the wrist rolls with the knob.
+				target = _stack.position + c.position + Vector3(0, 0.012, 0.045)
+				roll = _radio_twist * 0.55 * sin(clampf((k - 0.1) / 0.8, 0.0, 1.0) * PI)
+				press = 0.0
+			else:
+				target = _stack.position + c.position + Vector3(0, 0.012, 0.05 - 0.03 * press)
+			for key in _radio_ctrls:
+				var n: Node3D = _radio_ctrls[key]
+				n.position.z = n.get_meta("rest_z") - (0.006 * press if key == _radio_ctrl else 0.0)
 	# Blend the hand from wherever _animate_honk left it (on the rim) to the target.
-	var target_local := _hands.to_local(_cockpit.to_global(target))
+	if _fidget_snap:
+		_fidget_target = target
+		_fidget_snap = false
+	else:
+		_fidget_target = _fidget_target.lerp(target, 1.0 - exp(-20.0 * delta))
+	var target_local := _hands.to_local(_cockpit.to_global(_fidget_target))
 	_right_hand.position = _right_hand.position.lerp(target_local, reach)
 	_right_hand.rotation.z = lerpf(_right_hand.rotation.z, 0.2, reach)
 	_right_hand.rotation.x = lerpf(_right_hand.rotation.x, 0.9, reach)
+	_right_hand.rotation.y = roll * reach
 	if _fidget_t >= _fidget_len:
 		_fidget = ""
+		_fidget_reach = 0.0
+		_right_hand.rotation.y = 0.0
 		_fidget_wait = randf_range(FIDGET_GAP.x, FIDGET_GAP.y)
-		_gear_stick.rotation.x = 0.0
-		_mirror.basis = _mirror_base
+		_reset_fidget_props()
+
+
+## Put everything a fidget may have moved back where it rests.
+func _reset_fidget_props() -> void:
+	_gear_stick.rotation.x = 0.0
+	_mirror.basis = _mirror_base
+	for b in _buttons:
+		b.position.z = -0.425
+		(b.material_override as ShaderMaterial).set_shader_parameter("tint", Color(0.9, 0.5, 0.15))
+	for key in _radio_ctrls:
+		var n: Node3D = _radio_ctrls[key]
+		n.position.z = n.get_meta("rest_z")
+
+
+# --- Stereo -------------------------------------------------------------------
+
+## Radio face on the centre stack: the screen, a seek button either side of a volume/power knob.
+func _build_radio() -> void:
+	var screen := _ipart(Vector3(RADIO_SCREEN_W, 0.1, 0.02), RADIO_SCREEN_POS, RADIO_OFF_COL)
+	_radio_screen_mat = screen.material_override as ShaderMaterial
+	var face_z := RADIO_SCREEN_POS.z + 0.012
+	# Scrolling "song title" block, and a volume bar that replaces it for a moment.
+	_radio_marquee = _ipart(Vector3(0.06, 0.016, 0.004), Vector3(RADIO_SCREEN_POS.x, RADIO_SCREEN_POS.y + 0.015, face_z), RADIO_LIT_COL)
+	_radio_vol_bar = _ipart(Vector3(RADIO_SCREEN_W - 0.04, 0.014, 0.004), Vector3(RADIO_SCREEN_POS.x, RADIO_SCREEN_POS.y - 0.02, face_z), RADIO_LIT_COL)
+	_radio_marquee.visible = false
+	_radio_vol_bar.visible = false
+	var y := 0.595
+	for side in [["prev", -0.08], ["next", 0.08]]:
+		var b := _ipart(Vector3(0.045, 0.025, 0.02), Vector3(RADIO_SCREEN_POS.x + side[1], y, -0.425), Color(0.32, 0.32, 0.34))
+		b.set_meta("rest_z", b.position.z)
+		_radio_ctrls[side[0]] = b
+	# Knob: a pivot facing the driver (spins about Z) holding the cylinder and a white notch.
+	_radio_knob = Node3D.new()
+	_radio_knob.position = Vector3(RADIO_SCREEN_POS.x, y, -0.418)
+	_radio_knob.set_meta("rest_z", _radio_knob.position.z)
+	_build_parent.add_child(_radio_knob)
+	var knob := _icyl(0.022, 0.03, Vector3.ZERO, Color(0.1, 0.1, 0.11), Vector3(PI * 0.5, 0, 0), 8)
+	knob.reparent(_radio_knob, false)
+	var notch := _ipart(Vector3(0.005, 0.012, 0.004), Vector3(0, 0.012, 0.016), Color(0.9, 0.9, 0.85))
+	notch.reparent(_radio_knob, false)
+	_radio_ctrls["knob"] = _radio_knob
+
+
+## The player pressed a stereo key: "next", "prev", "power", "vol_up" or "vol_down".
+func radio_press(kind: String) -> void:
+	if kind == "vol_up":
+		_knob_spin_to -= 0.45                    # clockwise, seen from the seat
+	elif kind == "vol_down":
+		_knob_spin_to += 0.45
+	if not _cockpit.visible:
+		return
+	_radio_ctrl = kind if kind in ["next", "prev"] else "knob"
+	_radio_twist = 1.0 if kind == "vol_up" else (-1.0 if kind == "vol_down" else 0.0)
+	var press_len := 2.0 * RADIO_REACH + RADIO_HOLD
+	if _fidget == "radio":
+		if _fidget_t > _fidget_len - RADIO_REACH:
+			_fidget_t = _fidget_len - _fidget_t   # on the way back: turn around
+		elif _fidget_t > RADIO_REACH:
+			_fidget_t = RADIO_REACH                # already there: press again
+	else:
+		if _fidget != "":
+			# Abandon the idle fidget; carry on from where the hand already is.
+			_reset_fidget_props()
+			_fidget_t = _fidget_reach * RADIO_REACH
+		else:
+			_fidget_t = 0.0
+			_fidget_snap = true
+		_fidget = "radio"
+	_fidget_len = press_len
+
+
+func radio_show_track() -> void:
+	_radio_flash = 1.0
+	_radio_scroll = 0.0
+
+
+func radio_show_power(on: bool) -> void:
+	_radio_on = on
+	_radio_flash = 1.0 if on else 0.0
+	_radio_scroll = 0.0
+
+
+func radio_show_volume(level: int, max_level: int) -> void:
+	_radio_vol = level / float(max_level)
+	_radio_vol_show = 1.5
+
+
+func _update_radio(delta: float) -> void:
+	_knob_spin = lerpf(_knob_spin, _knob_spin_to, 1.0 - exp(-14.0 * delta))
+	_radio_knob.rotation.z = _knob_spin
+	_radio_flash = move_toward(_radio_flash, 0.0, delta * 2.5)
+	_radio_vol_show = maxf(_radio_vol_show - delta, 0.0)
+	var base := RADIO_ON_COL if _radio_on else RADIO_OFF_COL
+	# Track change: the screen blinks off, then glows bright and settles.
+	var blink := 0.3 if _radio_flash > 0.85 else 1.0
+	_radio_screen_mat.set_shader_parameter("tint", base.lerp(RADIO_LIT_COL, _radio_flash * _radio_flash) * blink)
+	var showing_vol := _radio_vol_show > 0.0
+	_radio_vol_bar.visible = showing_vol
+	if showing_vol:
+		var w := RADIO_SCREEN_W - 0.04
+		_radio_vol_disp = lerpf(_radio_vol_disp, _radio_vol, 1.0 - exp(-14.0 * delta))
+		var s := maxf(_radio_vol_disp, 0.02)
+		_radio_vol_bar.scale.x = s
+		_radio_vol_bar.position.x = RADIO_SCREEN_POS.x - w * 0.5 + w * s * 0.5
+	# Song title scrolling across the display while it plays.
+	_radio_marquee.visible = _radio_on and _radio_flash < 0.85
+	if _radio_marquee.visible:
+		_radio_scroll = fmod(_radio_scroll + delta * 0.35, 1.0)
+		var span := RADIO_SCREEN_W - 0.06 - 0.02
+		_radio_marquee.position.x = RADIO_SCREEN_POS.x - span * 0.5 + span * _radio_scroll
 
 
 ## Rear-view mirror: housing + glass, angled toward the driver. The glass shows a SubViewport
 ## rendered by a camera placed where the driver's line of sight bounces off the mirror.
 func _build_mirror(trim: Color) -> void:
 	_mirror = Node3D.new()
-	_mirror.position = MIRROR_POS
-	# Angle it like a real mirror: its normal bisects "toward the driver's eye" and "out the
-	# rear window", so the driver's line of sight bounces straight back through the car.
-	var to_eye := (DRIVER_EYE - MIRROR_POS).normalized()
-	var to_back := Vector3(0, 0.03, 1).normalized()
-	var n := (to_eye + to_back).normalized()
-	_mirror.basis = Basis.looking_at(-n, Vector3.UP)      # looking_at points -Z at the target: +Z = n
-	_mirror_base = _mirror.basis
 	_cockpit.add_child(_mirror)
+	_aim_mirror()
 	var housing := MeshInstance3D.new()
 	var hb := BoxMesh.new()
 	hb.size = Vector3(0.27, 0.075, 0.03)
@@ -867,6 +925,17 @@ func _build_mirror(trim: Color) -> void:
 	_mirror.add_child(glass)
 
 
+## Place the mirror at _mirror_pos and angle it like a real one: its normal bisects "toward the
+## driver's eye" and "out the rear window", so the line of sight bounces straight back.
+func _aim_mirror() -> void:
+	_mirror.position = _mirror_pos
+	var to_eye := (_eye - _mirror_pos).normalized()
+	var to_back := Vector3(0, 0.03, 1).normalized()
+	var n := (to_eye + to_back).normalized()
+	_mirror.basis = Basis.looking_at(-n, Vector3.UP)      # looking_at points -Z at the target: +Z = n
+	_mirror_base = _mirror.basis
+
+
 ## Aim the mirror camera: reflect the driver's view ray off the mirror plane.
 func _update_mirror() -> void:
 	var live := _cockpit.visible
@@ -882,97 +951,12 @@ func _update_mirror() -> void:
 	_mirror_cam.global_transform = Transform3D(Basis.looking_at(out, up), mx.origin - n * 0.02)
 
 
-## The rest of the cabin around the driver: floor, seats, console, full-length doors,
-## pillars, headliner and rear shelf, so looking around from inside shows a whole car.
-func _build_cabin(trim: Color, dash: Color, liner: Color) -> void:
-	var carpet := Color(0.16, 0.13, 0.11)
-	var seat := Color(0.36, 0.27, 0.2)
-	var seat_insert := Color(0.46, 0.36, 0.26)
-	var chrome := Color(0.7, 0.72, 0.75)
-	# Floor, footwell wall under the dash, transmission tunnel
-	_ipart(Vector3(1.76, 0.04, 2.95), Vector3(0, 0.44, 0.62), carpet)
-	_ipart(Vector3(1.76, 0.3, 0.05), Vector3(0, 0.6, -0.84), dash)
-	_ipart(Vector3(0.3, 0.12, 2.4), Vector3(0, 0.5, 0.6), carpet.darkened(0.15))
-	# Front seats: cushion, reclined backrest with a fabric insert, headrest on posts
-	for sx in [-1.0, 1.0]:
-		var x: float = sx * 0.42
-		_ipart(Vector3(0.52, 0.14, 0.52), Vector3(x, 0.58, 0.4), seat)
-		_ipart(Vector3(0.34, 0.02, 0.4), Vector3(x, 0.655, 0.4), seat_insert)
-		var back := _ipart(Vector3(0.52, 0.6, 0.12), Vector3(x, 0.94, 0.76), seat)
-		back.rotation.x = 0.13
-		var insert := _ipart(Vector3(0.34, 0.44, 0.02), Vector3(x, 0.93, 0.695), seat_insert)
-		insert.rotation.x = 0.13
-		var headrest := _ipart(Vector3(0.28, 0.16, 0.1), Vector3(x, 1.34, 0.84), seat)
-		var posts: Array[MeshInstance3D] = []
-		for px in [-0.08, 0.08]:
-			posts.append(_ipart(Vector3(0.015, 0.08, 0.015), Vector3(x + px, 1.24, 0.83), chrome))
-		# The front seat backs sit right in the mirror's line of sight in this compact cabin;
-		# keep them out of the mirror so it shows the rear window (see MIRROR_HIDDEN_LAYER).
-		for mi in [back, insert, headrest] + posts:
-			mi.layers = MIRROR_HIDDEN_LAYER
-		_ipart(Vector3(0.56, 0.06, 0.56), Vector3(x, 0.49, 0.4), trim)   # seat base
-	# Centre console: gear lever with a wooden knob, handbrake, cup holders
-	_ipart(Vector3(0.22, 0.2, 0.62), Vector3(0, 0.56, 0.12), trim)
-	# Gear stick on a pivot at its base so the driver can knock it through the gears.
-	_gear_stick = Node3D.new()
-	_gear_stick.position = Vector3(0, 0.65, -0.04)
-	_cockpit.add_child(_gear_stick)
-	_ipart(Vector3(0.03, 0.18, 0.03), Vector3(0, 0.09, 0), trim).reparent(_gear_stick, false)
-	_gear_knob = _ipart(Vector3(0.06, 0.06, 0.06), Vector3(0, 0.19, 0), Color(0.4, 0.24, 0.12))
-	_gear_knob.reparent(_gear_stick, false)
-	var hb := _ipart(Vector3(0.04, 0.04, 0.28), Vector3(0.05, 0.7, 0.3), trim)
-	hb.rotation.x = -0.35
-	for cz in [0.18, 0.3]:
-		_icyl(0.035, 0.02, Vector3(-0.05, 0.665, cz), Color(0.05, 0.05, 0.05), Vector3.ZERO, 8)
-	# Rear bench seat with two headrests and a folding armrest
-	_ipart(Vector3(1.62, 0.16, 0.55), Vector3(0, 0.58, 1.55), seat)
-	_ipart(Vector3(1.4, 0.02, 0.45), Vector3(0, 0.665, 1.55), seat_insert)
-	# Lower backrest so the rear window (and the rear-view mirror's view through it) stays open.
-	var rback := _ipart(Vector3(1.62, 0.44, 0.14), Vector3(0, 0.87, 1.92), seat)
-	rback.rotation.x = 0.16
-	for x in [-0.48, 0.48]:
-		_ipart(Vector3(0.38, 0.3, 0.02), Vector3(x, 0.87, 1.85), seat_insert).rotation.x = 0.16
-		_ipart(Vector3(0.24, 0.11, 0.08), Vector3(x, 1.15, 1.98), seat)
-	_ipart(Vector3(0.2, 0.1, 0.4), Vector3(0, 0.72, 1.7), seat_insert)
-	# Doors along the whole cabin: lower panel, rear-door upper panel and sill, armrests,
-	# chrome handles, speaker grilles
-	for sx in [-1.0, 1.0]:
-		var dx: float = sx * 0.9
-		_ipart(Vector3(0.05, 0.34, 2.9), Vector3(dx, 0.5, 0.6), dash.darkened(0.1))
-		_ipart(Vector3(0.05, 0.28, 1.2), Vector3(dx, 0.8, 1.4), dash)
-		_ipart(Vector3(0.06, 0.04, 1.2), Vector3(dx, 0.95, 1.4), trim)
-		_ipart(Vector3(0.02, 0.02, 2.95), Vector3(dx - sx * 0.03, 0.66, 0.62), trim)   # door seam strip
-		for az in [0.12, 1.4]:
-			_ipart(Vector3(0.09, 0.05, 0.42), Vector3(sx * 0.85, 0.85, az), seat)
-			_ipart(Vector3(0.02, 0.03, 0.1), Vector3(sx * 0.87, 0.9, az - 0.32), chrome)
-		for sz in [-0.45, 1.15]:
-			_icyl(0.07, 0.02, Vector3(sx * 0.87, 0.52, sz), Color(0.06, 0.06, 0.06), Vector3(0, 0, PI * 0.5), 8)
-		# B-pillar, C-pillar and roof rail framing the side windows
-		_ipart(Vector3(0.09, 0.42, 0.12), Vector3(sx * 0.88, 1.14, 0.78), trim)
-		_ipart(Vector3(0.09, 0.42, 0.26), Vector3(sx * 0.87, 1.14, 2.0), trim)
-		_ipart(Vector3(0.07, 0.06, 2.95), Vector3(sx * 0.88, 1.33, 0.62), trim)
-		# Sun visors
-		var visor := _ipart(Vector3(0.42, 0.02, 0.18), Vector3(sx * 0.42, 1.32, -0.72), liner.darkened(0.08))
-		visor.rotation.x = 0.15
-	# Headliner over the back seats, dome light, rear window frame, parcel shelf
-	_ipart(Vector3(1.8, 0.04, 1.6), Vector3(0, 1.36, 1.3), liner)
-	_ipart(Vector3(0.16, 0.02, 0.08), Vector3(0, 1.335, 0.55), Color(0.95, 0.88, 0.7))
-	_ipart(Vector3(1.8, 0.08, 0.08), Vector3(0, 1.32, 2.12), trim)
-	_ipart(Vector3(1.72, 0.04, 0.32), Vector3(0, 0.95, 2.14), trim)
-	_ipart(Vector3(1.76, 0.52, 0.05), Vector3(0, 0.7, 2.28), dash)
-	# A box of tissues on the rear shelf (every desert road trip has one)
-	_ipart(Vector3(0.22, 0.09, 0.12), Vector3(0.45, 1.015, 2.12), Color(0.92, 0.9, 0.86))
-	_ipart(Vector3(0.1, 0.03, 0.06), Vector3(0.45, 1.07, 2.12), Color(0.98, 0.98, 0.98))
-
-
 func _update_cockpit(delta: float) -> void:
 	_wheel_spin.rotation.z = _steer * 2.0
 	_hands.rotation.z = _steer * 0.6
 	_animate_honk(delta)
 	_animate_fidget(delta)
-	_speedo_needle.rotation.z = deg_to_rad(120.0) - clampf(speed_kmh / 200.0, 0.0, 1.0) * deg_to_rad(240.0)
-	var rpm := clampf(0.15 + fmod(absf(_wheel_spin_speed[2]) * 0.012, 0.85), 0.0, 1.0)
-	_rpm_needle.rotation.z = lerp_angle(_rpm_needle.rotation.z, deg_to_rad(120.0) - rpm * deg_to_rad(240.0), 1.0 - exp(-10.0 * delta))
+	_update_radio(delta)
 	# Beads swing with sideways acceleration.
 	var lat := (global_transform.basis.transposed() * linear_velocity).x
 	var accel := (lat - _lat_vel_prev) / maxf(delta, 0.001)
@@ -1003,7 +987,7 @@ func _ipart(size: Vector3, pos: Vector3, col: Color) -> MeshInstance3D:
 	mi.mesh = bm
 	mi.position = pos
 	mi.material_override = PS2.material(col)
-	_cockpit.add_child(mi)
+	_build_parent.add_child(mi)
 	return mi
 
 
@@ -1019,57 +1003,7 @@ func _icyl(radius: float, length: float, pos: Vector3, col: Color, rot: Vector3,
 	mi.position = pos
 	mi.rotation = rot
 	mi.material_override = PS2.material(col)
-	_cockpit.add_child(mi)
+	_build_parent.add_child(mi)
 	return mi
 
 
-# --- Underglow -------------------------------------------------------------------
-
-func _build_underglow(size: Vector3) -> void:
-	if _glow == null:
-		_glow = MeshInstance3D.new()
-		_glow.top_level = true
-		_glow_mat = StandardMaterial3D.new()
-		_glow_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		_glow_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		_glow_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-		_glow_mat.albedo_texture = PS2.smoke_texture(32)
-		_glow_mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
-		_glow.material_override = _glow_mat
-		add_child(_glow)
-		_led_mat = StandardMaterial3D.new()
-		_led_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		_led_root = Node3D.new()
-		add_child(_led_root)
-	for child in _led_root.get_children():
-		child.queue_free()
-	_glow_kind = CarModels.LIST[model_index].get("glow")
-	_glow.visible = _glow_kind != null
-	if _glow_kind == null:
-		return
-	var plane := PlaneMesh.new()
-	plane.size = Vector2(size.x + 2.8, size.z + 2.6)
-	_glow.mesh = plane
-	# LED strips hidden under the floor pan: flat, downward-facing strips set in from the
-	# body edges, so only the glow on the ground shows from outside. (Back-face culling
-	# hides them from above; they're only seen if the camera is under the car.)
-	var y := CarModels.GROUND_Y + 0.42
-	var sx := size.x * 0.5 - 0.4
-	var sz := size.z * 0.5 - 0.75
-	var strips := [
-		[Vector2(0.06, sz * 2.0), Vector3(-sx, y, 0)],
-		[Vector2(0.06, sz * 2.0), Vector3(sx, y, 0)],
-		[Vector2(sx * 2.0, 0.06), Vector3(0, y, -sz)],
-		[Vector2(sx * 2.0, 0.06), Vector3(0, y, sz)],
-	]
-	for st in strips:
-		var mi := MeshInstance3D.new()
-		var p := PlaneMesh.new()
-		p.size = st[0]
-		p.orientation = PlaneMesh.FACE_Y
-		p.flip_faces = true        # face the ground
-		mi.mesh = p
-		mi.position = st[1]
-		mi.material_override = _led_mat
-		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		_led_root.add_child(mi)

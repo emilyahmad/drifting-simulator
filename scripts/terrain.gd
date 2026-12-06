@@ -3,39 +3,40 @@ extends Node3D
 
 const PS2 := preload("res://scripts/ps2.gd")
 
-const GRID := 161          # vertices per side
+const GRID := 101          # vertices per side
 const STEP := 4.0          # meters between vertices (coarse = PS2 poly budget)
-const HALF := (GRID - 1) * STEP * 0.5   # 320 m (640 m square map)
-const PAD_RADIUS := 55.0
+const HALF := (GRID - 1) * STEP * 0.5   # 200 m (400 m square map; open to the highway on the north side)
+const PAD_RADIUS := 38.0
+const ROAD_FLAT := 16.0     # half-width of the flattened strip under the road out to the highway
 # Landmark sites (flattened ground), all within ~150-190 m of spawn. See landmarks.gd.
-const OASIS := Vector2(150, -20)
-const OASIS_R := 75.0
+const OASIS := Vector2(88, -10)
+const OASIS_R := 46.0
 const OASIS_H := 2.5
-const POND_R := 22.0
+const POND_R := 16.0
 const POND_DEPTH := 1.6        # ~0.9 m of water: cars wade through with the body above the surface
 const WATER_LEVEL := OASIS_H - 0.7
-const RUINS := Vector2(-150, 40)          # Najdi mud-brick compound
-const COLONNADE := Vector2(-30, -150)     # Palmyra-style lost city of pillars
-const TEMPLE := Vector2(110, 130)         # small temple of columns
-const LONE_ARCH := Vector2(-120, 150)
-const SCALLOP_GATE := Vector2(150, -165)
-const CHAPEL := Vector2(0, 190)         # sandstone cliff chapel (facade faces spawn, -Z)
-const CARVED_TOMB := Vector2(-240, -70)   # Nabataean-style rock-cut tomb (facade faces +X)
-const WIND_ARCH := Vector2(245, 75)       # natural sandstone arch, opening along Z
-const RAILWAY := Vector2(90, -255)        # old station; the line runs east-west
-const BEDOUIN_CAMP := Vector2(205, 230)
+const RUINS := Vector2(-88, 28)          # Najdi mud-brick compound
+const COLONNADE := Vector2(-122, -98)     # Palmyra-style lost city of pillars
+const TEMPLE := Vector2(66, 82)         # small temple of columns
+const LONE_ARCH := Vector2(-70, 112)
+const SCALLOP_GATE := Vector2(90, -92)
+const CHAPEL := Vector2(8, 128)         # sandstone cliff chapel (facade faces spawn, -Z)
+const CARVED_TOMB := Vector2(-160, 2)   # Nabataean-style rock-cut tomb (facade faces +X)
+const WIND_ARCH := Vector2(150, 52)       # natural sandstone arch, opening along Z
+const RAILWAY := Vector2(110, -150)        # old station; the line runs east-west
+const BEDOUIN_CAMP := Vector2(118, 150)
 ## [centre, flatten radius, ground height]
 const SITES := [
-	[RUINS, 85.0, 4.0],
-	[COLONNADE, 110.0, 3.0],
-	[TEMPLE, 45.0, 3.5],
-	[LONE_ARCH, 40.0, 2.0],
-	[SCALLOP_GATE, 40.0, 3.0],
-	[CHAPEL, 75.0, 3.0],
-	[CARVED_TOMB, 55.0, 3.0],
-	[WIND_ARCH, 45.0, 2.5],
-	[RAILWAY, 60.0, 2.5],
-	[BEDOUIN_CAMP, 45.0, 3.0],
+	[RUINS, 55.0, 4.0],
+	[COLONNADE, 66.0, 3.0],
+	[TEMPLE, 30.0, 3.5],
+	[LONE_ARCH, 28.0, 2.0],
+	[SCALLOP_GATE, 28.0, 3.0],
+	[CHAPEL, 48.0, 3.0],
+	[CARVED_TOMB, 36.0, 3.0],
+	[WIND_ARCH, 30.0, 2.5],
+	[RAILWAY, 40.0, 2.5],
+	[BEDOUIN_CAMP, 30.0, 3.0],
 ]
 
 var _ridge := FastNoiseLite.new()
@@ -56,14 +57,19 @@ func _ready() -> void:
 
 func height_at(x: float, z: float) -> float:
 	var d := Vector2(x, z).length()
-	var mask := smoothstep(PAD_RADIUS, PAD_RADIUS + 90.0, d)
+	var mask := smoothstep(PAD_RADIUS, PAD_RADIUS + 60.0, d)
 	# Stretch along x so crests form long transverse dunes.
 	var ridge := _ridge.get_noise_2d(x * 0.55, z) * 0.5 + 0.5
 	var swell := _swell.get_noise_2d(x, z) * 0.5 + 0.5
 	var dunes := ridge * ridge * 16.0 + swell * 10.0
-	var edge := maxf(absf(x), absf(z))
+	# Dune wall round the east, west and south edges; the north side is open (the highway).
+	var edge := maxf(absf(x), z)
 	var border := smoothstep(HALF - 100.0, HALF - 6.0, edge) * 9.0
 	var h := dunes * mask + border
+	# Everything flattens towards the north edge so the sand meets the highway's flat ground.
+	h *= smoothstep(-HALF, -HALF + 80.0, z)
+	# A flat strip under the road from the spawn pad out to the highway.
+	h = lerpf(h, 0.0, (1.0 - smoothstep(ROAD_FLAT, ROAD_FLAT + 26.0, absf(x))) * (1.0 - smoothstep(-30.0, 10.0, z)))
 	var p := Vector2(x, z)
 	h = lerpf(h, OASIS_H, 1.0 - smoothstep(OASIS_R * 0.55, OASIS_R, p.distance_to(OASIS)))
 	for site in SITES:
@@ -139,7 +145,7 @@ func _build() -> void:
 
 	var mi := MeshInstance3D.new()
 	mi.mesh = mesh
-	mi.material_override = PS2.material(Color.WHITE, PS2.sand_texture(), true, 0.125, 0.6)
+	mi.material_override = PS2.ground_material(Color.WHITE, PS2.sand_texture(), true, 0.125, 0.6)
 	add_child(mi)
 
 	# Collision: uniform scale keeps the heightmap happy in Jolt.
@@ -161,8 +167,7 @@ func _build() -> void:
 	# Invisible walls at the map edge.
 	for w in [[Vector3(HALF + 2, 50, 0), Vector3(4, 100, HALF * 2)],
 			[Vector3(-HALF - 2, 50, 0), Vector3(4, 100, HALF * 2)],
-			[Vector3(0, 50, HALF + 2), Vector3(HALF * 2, 100, 4)],
-			[Vector3(0, 50, -HALF - 2), Vector3(HALF * 2, 100, 4)]]:
+			[Vector3(0, 50, HALF + 2), Vector3(HALF * 2, 100, 4)]]:
 		var box := BoxShape3D.new()
 		box.size = w[1]
 		var wcs := CollisionShape3D.new()
@@ -172,7 +177,7 @@ func _build() -> void:
 
 	# Endless flat desert beyond the playable area (visual only, swallowed by fog).
 	# Four subdivided strips around the map, never under it: one huge plane z-fought with the dunes.
-	var far_mat := PS2.material(Color(0.66, 0.36, 0.2), null, false, 1.0, 0.0)
+	var far_mat := PS2.ground_material(Color(0.66, 0.36, 0.2), null, false, 1.0, 0.0)
 	var r := HALF - 12.0
 	const OUT := 4500.0
 	for strip in [[Vector2(0, -(r + OUT) * 0.5), Vector2(OUT * 2, OUT - r)],
@@ -185,7 +190,7 @@ func _build() -> void:
 		pm.subdivide_depth = 16
 		var far := MeshInstance3D.new()
 		far.mesh = pm
-		far.position = Vector3(strip[0].x, -0.3, strip[0].y)
+		far.position = Vector3(strip[0].x, -1.5, strip[0].y)
 		far.material_override = far_mat
 		add_child(far)
 

@@ -10,13 +10,15 @@ uniform float uv_scale = 1.0;
 uniform float affine_strength = 1.0;
 // Lower = chunkier vertex snapping (bigger wobble).
 uniform vec2 snap_resolution = vec2(320.0, 224.0);
+// Off for big ground polygons: differently-snapped overlapping layers z-fight.
+uniform bool snap_vertices = true;
 
 varying vec3 affine_uv;
 
 void vertex() {
 	vec4 clip = PROJECTION_MATRIX * MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
 	affine_uv = vec3(UV * uv_scale * clip.w, clip.w);
-	if (clip.w > 0.0) {
+	if (snap_vertices && clip.w > 0.0) {
 		vec2 ndc = clip.xy / clip.w;
 		ndc = round(ndc * snap_resolution * 0.5) / (snap_resolution * 0.5);
 		clip.xy = ndc * clip.w;

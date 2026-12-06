@@ -23,11 +23,15 @@ var found := 0
 var found_max := 0
 var car_index := 0
 var camera_name := "CHASE"
+var on_highway := false
 var display_name := "MAXIMIZED"
 var paused := false
+var mobile := false
 var _items: Array = []
 var _sel := 0
 var _t := 0.0
+## The Giza streets and buildings are real map data; ODbL asks for this to be shown.
+const MAP_CREDIT := "Map of Giza: (c) OpenStreetMap contributors and Overture Maps Foundation (Google Open Buildings, Microsoft ML Buildings), ODbL 1.0 - openstreetmap.org/copyright"
 var _show_credits := false
 
 
@@ -51,7 +55,7 @@ func _ready() -> void:
 	add_child(plate)
 
 	var logo := Label.new()
-	logo.text = "RIYADH DRIFT"
+	logo.text = "تفحيط الرياض"
 	var ls := LabelSettings.new()
 	ls.font = UI.en()
 	ls.font_size = 44
@@ -73,29 +77,42 @@ func _ready() -> void:
 
 func open(is_paused: bool) -> void:
 	paused = is_paused
-	_items = ["resume", "car", "camera", "display", "restart", "credits", "quit"] if paused else ["start", "car", "camera", "display", "credits", "quit"]
 	_sel = 0
+	refresh_items()
 	_show_credits = false
 	visible = true
 
 
+## Mobile drops the window/quit items (no keyboard or desktop window on a phone).
+func refresh_items() -> void:
+	var cur: String = _items[_sel] if _sel < _items.size() else ""
+	_items = ["resume", "car", "world", "camera", "controls", "display", "restart", "credits", "quit"] if paused else ["start", "car", "world", "camera", "controls", "display", "credits", "quit"]
+	if mobile:
+		_items.erase("display")
+		_items.erase("quit")
+	_sel = maxi(_items.find(cur), 0)
+
+
 func _labels(id: String) -> Array:
 	match id:
-		"start": return ["start drift", "ابدأ التفحيط"]
-		"resume": return ["resume", "استئناف"]
-		"restart": return ["restart", "من جديد"]
-		"quit": return ["quit", "خروج"]
-		"credits": return ["credits", "الحقوق"]
-		"display": return ["display: " + display_name.to_lower(), "الشاشة"]
-		"camera": return ["camera: " + camera_name.to_lower(), "الكاميرا"]
+		"start": return ["ابدأ التفحيط", ""]
+		"resume": return ["استئناف", ""]
+		"restart": return ["من جديد", ""]
+		"quit": return ["خروج", ""]
+		"credits": return ["الحقوق", ""]
+		"display": return ["الشاشة: " + display_name, ""]
+		"world": return ["الذهاب إلى: " + ("المدينة" if on_highway else "الهضبة"), ""]
+		"camera": return ["الكاميرا: " + camera_name, ""]
+		"controls": return ["التحكم: " + ("جوال" if mobile else "كمبيوتر"), ""]
 		"car":
-			var m: Dictionary = CarModels.LIST[car_index]
-			return ["car:  < " + String(m["name"]).to_lower() + " >", m["ar"]]
+			var m: Dictionary = CarModels.PLAYER[car_index]
+			return ["السيارة: > " + String(m["ar"]) + " <", ""]
 	return [id, ""]
 
 
 func _item_pos(i: int) -> Vector2:
-	return Vector2(86 - i * 9 + (12 if i == _sel else 0), ITEM_Y + i * ITEM_STEP)
+	var step := minf(ITEM_STEP, 185.0 / maxf(_items.size() - 1, 1))   # keep clear of the bottom bar
+	return Vector2(86 - i * 9 + (12 if i == _sel else 0), ITEM_Y + i * step)
 
 
 func _process(delta: float) -> void:
@@ -172,28 +189,20 @@ func _draw() -> void:
 	pill.set_border_width_all(2)
 	pill.set_corner_radius_all(10)
 	draw_style_box(pill, Rect2(10, 9, 380, 22))
-	var x := 22.0
-	for pair in [["Best Drift: ", UI.fmt(best)], ["   Total: ", UI.fmt(total)], ["   Landmarks: ", "%d/%d" % [found, found_max]]]:
-		UI.text(self, Vector2(x, 25), pair[0], 11, Color.WHITE, en, "l", 0)
-		x += UI.width(pair[0], 11, en)
-		UI.text(self, Vector2(x, 25), pair[1], 11, Color(1.0, 0.92, 0.3), en, "l", 0)
-		x += UI.width(pair[1], 11, en)
-	UI.text(self, Vector2(W - 12, 25), "أفضل تفحيط: " + UI.ar_digits(best), 12, Color.WHITE, ar, "r", 0)
+	UI.text(self, Vector2(22, 25), "أفضل تفحيط: " + UI.ar_digits(best) + "    المجموع: " + UI.ar_digits(total) + "    المعالم: " + UI.ar_digits(found) + "/" + UI.ar_digits(found_max), 11, Color.WHITE, ar, "l", 0)
 
-	UI.text(self, Vector2(380, 146), "تفحيط الرياض", 20, UI.AMBER, ar, "r", 4)
 	if paused:
-		UI.text(self, Vector2(46, 146), "PAUSED", 12, Color(1, 1, 1, 0.8), en)
+		UI.text(self, Vector2(380, 146), "إيقاف مؤقت", 14, Color(1, 1, 1, 0.8), ar, "r")
 
 	# Menu items
 	for i in _items.size():
 		var p := _item_pos(i)
 		var lab: Array = _labels(_items[i])
 		var on := i == _sel
-		var col := UI.AMBER if on else Color.WHITE
+		var col := Color.WHITE
 		if on:
 			draw_colored_polygon(PackedVector2Array([p + Vector2(-20, -14), p + Vector2(-8, -8), p + Vector2(-20, -2)]), col)
 		UI.text(self, p, lab[0], 22, col, en, "l", 5)
-		UI.text(self, p + Vector2(UI.width(lab[0], 22, en) + 12, -1), lab[1], 13, Color(col, 0.75), ar, "l", 3)
 
 	# Bottom bar contents (laid out on the 448-high base, shifted to the bottom edge)
 	draw_set_transform(Vector2(0, dy))
@@ -203,8 +212,8 @@ func _draw() -> void:
 	box.border_color = Color(0.7, 0.72, 0.76)
 	box.set_border_width_all(1)
 	draw_style_box(box, Rect2(10, 404, 214, 36))
-	UI.text(self, Vector2(16, 418), "Now Playing", 10, Color(1.0, 0.92, 0.3), en, "l", 0)
-	UI.text(self, Vector2(16, 433), "♪ Desert FM 92 - Night Ride", 10, Color.WHITE, en, "l", 0)
+	UI.text(self, Vector2(16, 418), "يعمل الآن", 10, Color.WHITE, en, "l", 0)
+	UI.text(self, Vector2(16, 433), "♪ إف إم الصحراء ٩٢ - رحلة الليل", 10, Color.WHITE, en, "l", 0)
 	var rc := Vector2(204, 422)
 	draw_circle(rc, 15, Color(0.04, 0.04, 0.05))
 	draw_arc(rc, 11, 0, TAU, 16, Color(0.2, 0.2, 0.22), 1.0)
@@ -214,7 +223,9 @@ func _draw() -> void:
 
 	# Button hints
 	var hx := 252.0
-	for hint in [["↑↓", "navigate"], ["←→", "car"], ["⏎", "select"], ["C", "camera"]]:
+	if mobile:
+		UI.text(self, Vector2(hx, 418), "المس للاختيار", 10, Color.WHITE, en, "l", 0)
+	for hint in ([] if mobile else [["↑↓", "تنقل"], ["←→", "السيارة"], ["⏎", "اختيار"], ["C", "الكاميرا"]]):
 		draw_circle(Vector2(hx + 7, 414), 8, Color(1, 1, 1, 0.9))
 		UI.text(self, Vector2(hx + 7, 418), hint[0], 9, Color(0.05, 0.05, 0.08), en, "c", 0)
 		UI.text(self, Vector2(hx + 18, 418), hint[1], 10, Color.WHITE, en, "l", 0)
@@ -234,9 +245,10 @@ func _draw() -> void:
 		panel.set_border_width_all(2)
 		panel.set_corner_radius_all(6)
 		draw_style_box(panel, Rect2(70, 120, 500, 200))
-		UI.text(self, Vector2(90, 152), "CREDITS", 20, UI.AMBER, en, "l", 4)
-		UI.text(self, Vector2(550, 152), "الحقوق", 18, UI.AMBER, ar, "r", 4)
+		UI.text(self, Vector2(90, 152), "الحقوق", 20, Color.WHITE, ar, "r", 4)
 		draw_multiline_string(ThemeDB.fallback_font, Vector2(90, 182), CarModels.CREDIT,
 				HORIZONTAL_ALIGNMENT_LEFT, 460, 12, -1, Color.WHITE)
-		UI.text(self, Vector2(320, 306), "press ENTER to close", 10, Color(1, 1, 1, 0.7), en, "c", 0)
+		draw_multiline_string(ThemeDB.fallback_font, Vector2(90, 262), MAP_CREDIT,
+				HORIZONTAL_ALIGNMENT_LEFT, 460, 10, -1, Color(1, 1, 1, 0.8))
+		UI.text(self, Vector2(320, 306), "المس للإغلاق" if mobile else "اضغط Enter للإغلاق", 10, Color(1, 1, 1, 0.7), en, "c", 0)
 		draw_set_transform(Vector2.ZERO)

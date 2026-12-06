@@ -1,0 +1,19 @@
+[remap]
+
+importer="mp3"
+type="AudioStreamMP3"
+uid="uid://d1j01s4nl7aoq"
+path="res://.godot/imported/03 - Bad Girls.mp3-c681a22df4a9ce7a826d103440e1b55a.mp3str"
+
+[deps]
+
+source_file="res://assets/music/03 - Bad Girls.mp3"
+dest_files=["res://.godot/imported/03 - Bad Girls.mp3-c681a22df4a9ce7a826d103440e1b55a.mp3str"]
+
+[params]
+
+loop=false
+loop_offset=0
+bpm=0
+beat_count=0
+bar_beats=4

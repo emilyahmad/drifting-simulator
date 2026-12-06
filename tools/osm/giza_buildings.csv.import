@@ -1,0 +1,19 @@
+[remap]
+
+importer="csv_translation"
+type="Translation"
+uid="uid://ccvatokdcvptv"
+
+[deps]
+
+files=["res://tools/osm/giza_buildings.height.translation", "res://tools/osm/giza_buildings.num.translation", "res://tools/osm/giza_buildings.class.translation", "res://tools/osm/giza_buildings.src.translation", "res://tools/osm/giza_buildings.rid.translation", "res://tools/osm/giza_buildings.wkt.translation"]
+
+source_file="res://tools/osm/giza_buildings.csv"
+dest_files=["res://tools/osm/giza_buildings.height.translation", "res://tools/osm/giza_buildings.num.translation", "res://tools/osm/giza_buildings.class.translation", "res://tools/osm/giza_buildings.src.translation", "res://tools/osm/giza_buildings.rid.translation", "res://tools/osm/giza_buildings.wkt.translation"]
+
+[params]
+
+compress=1
+delimiter=0
+unescape_keys=false
+unescape_translations=true

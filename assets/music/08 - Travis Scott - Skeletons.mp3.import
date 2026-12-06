@@ -1,0 +1,19 @@
+[remap]
+
+importer="mp3"
+type="AudioStreamMP3"
+uid="uid://cd4oax0jmhaye"
+path="res://.godot/imported/08 - Travis Scott - Skeletons.mp3-90d8c18054a75fb3dc5d9c784336b915.mp3str"
+
+[deps]
+
+source_file="res://assets/music/08 - Travis Scott - Skeletons.mp3"
+dest_files=["res://.godot/imported/08 - Travis Scott - Skeletons.mp3-90d8c18054a75fb3dc5d9c784336b915.mp3str"]
+
+[params]
+
+loop=false
+loop_offset=0
+bpm=0
+beat_count=0
+bar_beats=4

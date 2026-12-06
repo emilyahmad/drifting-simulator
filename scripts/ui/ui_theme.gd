@@ -7,40 +7,31 @@ const NAVY := Color(0.05, 0.12, 0.34)
 const OUTLINE := Color(0.03, 0.02, 0.02)
 
 static var _en: Font
-static var _ar: Font
 
 
-## Heavy italic for English. Embolden + slant guarantee the look even without a bold-italic face.
+## One font for everything: Arial Bold, upright, smooth (it has Arabic glyphs too).
 static func en() -> Font:
 	if _en == null:
-		var base := SystemFont.new()
-		base.font_names = PackedStringArray(["Helvetica Neue", "Arial", "DejaVu Sans"])
-		base.font_weight = 800
-		base.font_italic = true
-		base.antialiasing = TextServer.FONT_ANTIALIASING_NONE
-		var v := FontVariation.new()
-		v.base_font = base
-		v.variation_embolden = 0.7
-		v.variation_transform = Transform2D(Vector2(1.0, 0.0), Vector2(0.22, 1.0), Vector2.ZERO)
-		_en = v
+		var f := FontFile.new()
+		f.load_dynamic_font("res://assets/fonts/ArialBold.ttf")
+		f.antialiasing = TextServer.FONT_ANTIALIASING_GRAY
+		f.hinting = TextServer.HINTING_NONE
+		f.subpixel_positioning = TextServer.SUBPIXEL_POSITIONING_AUTO
+		_en = f
 	return _en
 
 
-## Bold upright Arabic (slanted Arabic script reads badly).
 static func ar() -> Font:
-	if _ar == null:
-		var f := SystemFont.new()
-		f.font_names = PackedStringArray(["Geeza Pro", "Noto Sans Arabic", "Arial", "Tahoma"])
-		f.font_weight = 700
-		f.antialiasing = TextServer.FONT_ANTIALIASING_NONE
-		_ar = f
-	return _ar
+	return en()
 
 
 ## Draws outlined text. anchor: "l" = pos is left edge, "c" = centre, "r" = right edge.
 static func text(ci: CanvasItem, pos: Vector2, s: String, size: int, col: Color, font: Font,
 		anchor := "l", outline := 4) -> void:
 	const BOX := 480.0
+	# All UI text is white; dark text (drawn on light plates) stays dark.
+	if col.get_luminance() > 0.45:
+		col = Color(1, 1, 1, col.a)
 	var align := HORIZONTAL_ALIGNMENT_LEFT
 	var p := pos
 	if anchor == "c":

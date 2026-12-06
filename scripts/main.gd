@@ -2,34 +2,22 @@
 ## and runs the menu -> play state plus drift scoring.
 extends Node3D
 
-const Terrain := preload("res://scripts/terrain.gd")
-const Skyline := preload("res://scripts/skyline.gd")
-const Landmarks := preload("res://scripts/landmarks.gd")
-const Creatures := preload("res://scripts/creatures.gd")
+const GizaMap := preload("res://scripts/giza_map.gd")
+const EgyptBackdrop := preload("res://scripts/egypt_backdrop.gd")
 const Car := preload("res://scripts/car.gd")
 const CarModels := preload("res://scripts/car_models.gd")
+const CityTraffic := preload("res://scripts/city_traffic.gd")
 const DriftFx := preload("res://scripts/drift_fx.gd")
 const SplashFx := preload("res://scripts/splash_fx.gd")
 const ChaseCam := preload("res://scripts/chase_camera.gd")
 const Hud := preload("res://scripts/ui/hud.gd")
 const Menu := preload("res://scripts/ui/menu.gd")
+const ModeSelect := preload("res://scripts/ui/mode_select.gd")
+const MobileControls := preload("res://scripts/ui/mobile_controls.gd")
 const Radio := preload("res://scripts/radio.gd")
+const SongPicker := preload("res://scripts/ui/song_picker.gd")
 const POST_SHADER := preload("res://shaders/ps2_post.gdshader")
 const SAVE_PATH := "user://riyadh_drift.cfg"
-const SPAWN := Vector3(0, 0, 0)
-const LANDMARKS := [
-	{"id": "oasis", "name": "THE HIDDEN OASIS", "ar": "الواحة المخفية", "pos": Terrain.OASIS, "r": 55.0},
-	{"id": "ruins", "name": "NAJDI RUINS", "ar": "الأطلال النجدية", "pos": Terrain.RUINS, "r": 55.0},
-	{"id": "pillars", "name": "LOST CITY OF PILLARS", "ar": "مدينة الأعمدة المفقودة", "pos": Terrain.COLONNADE, "r": 75.0},
-	{"id": "temple", "name": "TEMPLE OF COLUMNS", "ar": "معبد الأعمدة", "pos": Terrain.TEMPLE, "r": 35.0},
-	{"id": "arch", "name": "THE LONE ARCH", "ar": "القوس الوحيد", "pos": Terrain.LONE_ARCH, "r": 32.0},
-	{"id": "gate", "name": "THE SCALLOPED GATE", "ar": "البوابة المزخرفة", "pos": Terrain.SCALLOP_GATE, "r": 32.0},
-	{"id": "chapel", "name": "THE SANDSTONE CHAPEL", "ar": "كنيسة الصخر الرملي", "pos": Terrain.CHAPEL, "r": 55.0},
-	{"id": "tomb", "name": "THE CARVED TOMB", "ar": "القبر المنحوت", "pos": Terrain.CARVED_TOMB, "r": 40.0},
-	{"id": "wind_arch", "name": "THE WIND ARCH", "ar": "قوس الريح", "pos": Terrain.WIND_ARCH, "r": 32.0},
-	{"id": "railway", "name": "THE OLD RAILWAY STATION", "ar": "محطة القطار القديمة", "pos": Terrain.RAILWAY, "r": 45.0},
-	{"id": "camp", "name": "THE BEDOUIN CAMP", "ar": "مخيم البدو", "pos": Terrain.BEDOUIN_CAMP, "r": 32.0},
-]
 
 enum State { MENU, PLAYING, CINEMATIC }
 
@@ -48,7 +36,10 @@ var chase_cam: Camera3D
 var menu_cam: Camera3D
 var hud
 var menu
+var mode_select
+var mobile_controls
 var radio
+var song_picker
 var _radio_cfg := {}
 var state := State.MENU
 var _in_cockpit := false
@@ -61,6 +52,8 @@ var _live := 0.0
 var _grace := 0.0
 var _saved_model := 0
 var fullscreen := false
+var mobile := false       # touch-button play (picked on the launch screen, saved)
+var _mobile_saved := false
 var discovered := {}      # landmark id -> true (saved)
 var _inside := {}         # landmark id -> currently inside its area
 # Discovery drone shot
@@ -78,23 +71,22 @@ func _ready() -> void:
 	_setup_environment()
 	_load_save()
 
-	terrain = Terrain.new()
+	terrain = GizaMap.new()
 	add_child(terrain)
-	add_child(Skyline.new())
-	var landmarks = Landmarks.new()
-	landmarks.terrain = terrain
-	add_child(landmarks)
 
 	car = Car.new()
-	car.model_index = clampi(_saved_model, 0, CarModels.LIST.size() - 1)
+	car.model_index = clampi(_saved_model, 0, CarModels.PLAYER.size() - 1)
 	car.terrain = terrain
 	add_child(car)
-	car.global_position = SPAWN + Vector3(0, terrain.height_at(SPAWN.x, SPAWN.z) + 1.2, 0)
-
-	var creatures = Creatures.new()
-	creatures.terrain = terrain
-	creatures.car = car
-	add_child(creatures)
+	car.global_position = _spawn() + Vector3(0, 1.2, 0)
+	car.rotation.y = terrain.spawn_yaw
+	var traffic := CityTraffic.new()
+	traffic.roads = terrain.get_roads()
+	traffic.player = car
+	add_child(traffic)
+	var backdrop := EgyptBackdrop.new()
+	backdrop.follow = car
+	add_child(backdrop)
 
 	var fx = DriftFx.new()
 	fx.car = car
@@ -119,12 +111,18 @@ func _ready() -> void:
 	_setup_radio()
 	_apply_display()
 	_enter_menu(false)
+	_set_mobile(mobile)
+	# Launch screen: pick PC or Mobile play first (the menu waits behind it).
+	menu.visible = false
+	var touch := DisplayServer.is_touchscreen_available() or OS.has_feature("mobile")
+	mode_select.open(mobile if _mobile_saved else touch)
 
 
 # --- State -------------------------------------------------------------------
 
 func _enter_menu(paused: bool) -> void:
 	state = State.MENU
+	mobile_controls.set_active(false)
 	car.input_enabled = false
 	car.set_cockpit_view(false)
 	radio.set_cockpit(false)
@@ -133,10 +131,12 @@ func _enter_menu(paused: bool) -> void:
 	menu.best = best
 	menu.total = total
 	menu.found = discovered.size()
-	menu.found_max = LANDMARKS.size()
+	menu.found_max = terrain.landmarks.size()
 	menu.car_index = car.model_index
 	menu.camera_name = "COCKPIT" if _in_cockpit else "CHASE"
 	menu.display_name = "FULLSCREEN" if fullscreen else "MAXIMIZED"
+	menu.mobile = mobile
+	menu.on_highway = _at_plateau()
 	menu.open(paused)
 	menu_cam.h_offset = -2.4
 	menu_cam.fov = 55.0
@@ -150,7 +150,23 @@ func _start_playing() -> void:
 	hud.show_hints()
 	car.input_enabled = true
 	radio.set_ducked(false)
+	mobile_controls.set_active(mobile)
 	_apply_view()
+
+
+## PC <-> Mobile play: touch buttons + trimmed HUD/menu on mobile.
+func _set_mobile(on: bool) -> void:
+	mobile = on
+	hud.mobile = on
+	menu.mobile = on
+	mobile_controls.set_active(on and state == State.PLAYING)
+
+
+func _on_mode_picked(on: bool) -> void:
+	_set_mobile(on)
+	_mobile_saved = true
+	_save()
+	_enter_menu(false)
 
 
 func _apply_view() -> void:
@@ -174,17 +190,31 @@ func _on_menu_chosen(id: String) -> void:
 		"restart":
 			score = 0
 			_live = 0.0
-			car.request_reset(SPAWN + Vector3(0, terrain.height_at(SPAWN.x, SPAWN.z) + 1.2, 0))
+			score = 0
+			_live = 0.0
+			_place_car_at_spawn()
 			_start_playing()
 		"car_next", "car_prev":
-			var n: int = CarModels.LIST.size()
+			var n: int = CarModels.PLAYER.size()
 			car.set_model(wrapi(car.model_index + (1 if id == "car_next" else -1), 0, n))
 			menu.car_index = car.model_index
 			_save()
+		"world":
+			# Teleport between the city road and the pyramid plateau.
+			if _at_plateau():
+				_place_car_at_spawn()
+			else:
+				car.request_reset(Vector3(terrain.plateau.x, 1.2, terrain.plateau.y), 0.0)
+			menu.on_highway = not menu.on_highway
 		"camera":
 			toggle_view()
 		"display":
 			toggle_fullscreen()
+		"controls":
+			_set_mobile(not mobile)
+			_mobile_saved = true
+			_save()
+			menu.refresh_items()
 		"quit":
 			get_tree().quit()
 
@@ -206,9 +236,8 @@ func _process(delta: float) -> void:
 		hud.speed = car.speed_kmh
 		hud.angle = absf(rad_to_deg(car.body_slip))
 		hud.drifting = car.is_drifting
-		hud.fuel = car.rocket.fuel
-		hud.fuel_locked = car.rocket.locked
 		hud.boosting = car.rocket.firing
+		mobile_controls.boosting = car.rocket.firing
 		var fwd: float = -(car.global_transform.basis.transposed() * car.linear_velocity).z
 		_check_landmarks()
 		hud.gear = "R" if fwd < -0.5 else ("D" if fwd > 0.5 or Input.is_action_pressed("throttle") else "N")
@@ -239,7 +268,7 @@ func _physics_process(delta: float) -> void:
 ## Banner the first time the player reaches a landmark; a smaller name toast on later visits.
 func _check_landmarks() -> void:
 	var p := Vector2(car.global_position.x, car.global_position.z)
-	for lm in LANDMARKS:
+	for lm in terrain.landmarks:
 		var d := p.distance_to(lm["pos"])
 		var was: bool = _inside.get(lm["id"], false)
 		if not was and d < lm["r"]:
@@ -262,6 +291,7 @@ func _check_landmarks() -> void:
 func _start_cinematic(lm: Dictionary) -> void:
 	state = State.CINEMATIC
 	car.input_enabled = false     # car brakes to a stop while the shot plays
+	mobile_controls.set_active(false)
 	var cur := get_viewport().get_camera_3d()
 	_cine_from = cur.global_transform
 	var c: Vector2 = lm["pos"]
@@ -298,6 +328,7 @@ func _end_cinematic() -> void:
 	hud.cinematic = false
 	state = State.PLAYING
 	car.input_enabled = true
+	mobile_controls.set_active(mobile)
 	_apply_view()
 
 
@@ -321,7 +352,8 @@ func _unhandled_input(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 		return
 	if state == State.CINEMATIC:
-		if event.is_action_pressed("handbrake") or event.is_action_pressed("ui_accept") or event.is_action_pressed("quit"):
+		var tap: bool = mobile and event is InputEventScreenTouch and event.pressed
+		if tap or event.is_action_pressed("handbrake") or event.is_action_pressed("ui_accept") or event.is_action_pressed("quit"):
 			_end_cinematic()
 			get_viewport().set_input_as_handled()
 		return
@@ -347,7 +379,7 @@ func _unhandled_input(event: InputEvent) -> void:
 ## nearest spot where the whole car fits clear of walls, columns, rocks and so on.
 func _reset_car() -> void:
 	var here := Vector2(car.global_position.x, car.global_position.z)
-	var lim := Terrain.HALF - 30.0
+	var lim: float = terrain.half - 30.0
 	here = here.clamp(Vector2(-lim, -lim), Vector2(lim, lim))
 	var spot := _free_spot(here, lim)
 	car.request_reset(Vector3(spot.x, terrain.height_at(spot.x, spot.y) + 3.0, spot.y))
@@ -372,7 +404,7 @@ func _free_spot(from: Vector2, lim: float) -> Vector2:
 			q.transform = Transform3D(Basis(Vector3.UP, yaw), Vector3(p.x, terrain.height_at(p.x, p.y) + 2.2, p.y))
 			if space.intersect_shape(q, 1).is_empty():
 				return p
-	return Vector2(SPAWN.x, SPAWN.z)
+	return terrain.spawn
 
 
 ## RID of the ground's collision body, so the free-spot check ignores the sand itself.
@@ -381,6 +413,21 @@ func terrain_body_rid() -> RID:
 		if c is CollisionObject3D:
 			return c.get_rid()
 	return RID()
+
+
+# --- City <-> plateau ----------------------------------------------------------------
+
+func _at_plateau() -> bool:
+	return Vector2(car.global_position.x, car.global_position.z).distance_to(terrain.plateau) < 700.0
+
+
+## Where a new run starts: on Al Haram Street (the map knows where that is).
+func _spawn() -> Vector3:
+	return Vector3(terrain.spawn.x, 0, terrain.spawn.y)
+
+
+func _place_car_at_spawn() -> void:
+	car.request_reset(_spawn() + Vector3(0, 1.2, 0), terrain.spawn_yaw)
 
 
 # --- Save --------------------------------------------------------------------
@@ -392,6 +439,9 @@ func _load_save() -> void:
 		total = cfg.get_value("score", "total", 0)
 		_saved_model = cfg.get_value("car", "model", 0)
 		fullscreen = cfg.get_value("display", "fullscreen", false)
+		if cfg.has_section_key("input", "mobile"):
+			mobile = cfg.get_value("input", "mobile")
+			_mobile_saved = true
 		for k in ["on", "track", "volume", "shuffle"]:
 			if cfg.has_section_key("radio", k):
 				_radio_cfg[k] = cfg.get_value("radio", k)
@@ -405,6 +455,8 @@ func _save() -> void:
 	cfg.set_value("score", "total", total)
 	cfg.set_value("car", "model", car.model_index)
 	cfg.set_value("display", "fullscreen", fullscreen)
+	if _mobile_saved:
+		cfg.set_value("input", "mobile", mobile)
 	cfg.set_value("explore", "discovered", discovered.keys())
 	if radio:
 		cfg.set_value("radio", "on", radio.on)
@@ -420,6 +472,8 @@ func _swipe_input(event: InputEvent) -> bool:
 	var d := Vector2.ZERO
 	if event is InputEventPanGesture:            # macOS trackpad / precision touchpads
 		d = event.delta * SWIPE_TRACKPAD
+	elif mobile and (event is InputEventScreenTouch or event is InputEventScreenDrag):
+		return false                             # mobile: one-finger drag via the touch overlay
 	elif event is InputEventScreenTouch:
 		if event.pressed:
 			_touches[event.index] = event.position
@@ -437,12 +491,24 @@ func _swipe_input(event: InputEvent) -> bool:
 		d.x = -d.x
 	if SWIPE_INVERT_Y:
 		d.y = -d.y
-	# Drag the view: swipe left -> look right, swipe up -> look down (like a touch map).
+	_look(d)
+	return true
+
+
+## Drag the view: swipe left -> look right, swipe up -> look down (like a touch map).
+func _look(d: Vector2) -> void:
 	if _in_cockpit:
 		car.add_look(d.x, d.y * 0.6)
 	else:
 		chase_cam.add_orbit(d.x, d.y * 0.6)
-	return true
+
+
+func _on_touch_look(d: Vector2) -> void:
+	if SWIPE_INVERT_X:
+		d.x = -d.x
+	if SWIPE_INVERT_Y:
+		d.y = -d.y
+	_look(d)
 
 
 # --- Radio -------------------------------------------------------------------
@@ -453,10 +519,16 @@ func _setup_radio() -> void:
 	radio.track_changed.connect(hud.now_playing)
 	radio.volume_changed.connect(hud.show_volume)
 	radio.power_changed.connect(hud.radio_power)
+	# The dashboard stereo in the cockpit mirrors it.
+	radio.track_changed.connect(func(_t, _i, _c): car.radio_show_track())
+	radio.volume_changed.connect(car.radio_show_volume)
+	radio.power_changed.connect(car.radio_show_power)
 	# The horn retunes to whatever song is playing.
 	car.horn.prepare(Radio.KEYS.values())
 	radio.track_changed.connect(func(_t, _i, _c): car.horn.set_key(radio.current_key()))
 	radio.power_changed.connect(func(_on): car.horn.set_key(radio.current_key()))
+	song_picker.radio = radio
+	song_picker.picked.connect(_on_song_picked)
 	radio.volume = clampi(_radio_cfg.get("volume", radio.volume), 0, Radio.VOL_STEPS)
 	radio.shuffle = _radio_cfg.get("shuffle", false)
 	if radio.has_tracks():
@@ -467,17 +539,25 @@ func _setup_radio() -> void:
 
 
 ## Stereo keys work while driving and in the menu (not during the drone shot).
+func _on_song_picked(i: int) -> void:
+	radio.play_index(i)
+	car.radio_press("next")
+	_save()
+
+
 func _radio_input(event: InputEvent) -> bool:
 	if event.is_action_pressed("radio_toggle"):
 		radio.toggle()
-	elif event.is_action_pressed("radio_next", true):
-		radio.next()
-	elif event.is_action_pressed("radio_prev", true):
-		radio.prev()
+		car.radio_press("power")
+	elif event.is_action_pressed("radio_list"):
+		song_picker.open()
+		return true
 	elif event.is_action_pressed("radio_vol_up", true):
 		radio.volume_step(1)
+		car.radio_press("vol_up")
 	elif event.is_action_pressed("radio_vol_down", true):
 		radio.volume_step(-1)
+		car.radio_press("vol_down")
 	else:
 		return false
 	_save()
@@ -506,8 +586,7 @@ func _setup_input() -> void:
 		"quit": [KEY_ESCAPE],
 		"fullscreen": [KEY_F11],
 		"radio_toggle": [KEY_M],
-		"radio_next": [KEY_E],
-		"radio_prev": [KEY_Q],
+		"radio_list": [KEY_Q],
 		"radio_vol_up": [KEY_BRACKETRIGHT],
 		"radio_vol_down": [KEY_BRACKETLEFT],
 		"zoom_in": [KEY_EQUAL, KEY_KP_ADD],
@@ -529,10 +608,10 @@ func _setup_input() -> void:
 func _setup_environment() -> void:
 	# Sunset: dusky purple overhead fading to orange-red at the horizon.
 	var sky_mat := ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.3, 0.17, 0.36)
-	sky_mat.sky_horizon_color = Color(1.0, 0.5, 0.3)
+	sky_mat.sky_top_color = Color(0.28, 0.4, 0.62)
+	sky_mat.sky_horizon_color = Color(1.0, 0.76, 0.46)
 	sky_mat.sky_curve = 0.22
-	sky_mat.ground_horizon_color = Color(0.95, 0.52, 0.34)
+	sky_mat.ground_horizon_color = Color(0.95, 0.72, 0.46)
 	sky_mat.ground_bottom_color = Color(0.4, 0.2, 0.16)
 	sky_mat.sun_angle_max = 16.0
 	sky_mat.sun_curve = 0.08
@@ -548,10 +627,10 @@ func _setup_environment() -> void:
 	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
 	env.fog_enabled = true
 	env.fog_mode = Environment.FOG_MODE_DEPTH
-	env.fog_light_color = Color(0.95, 0.6, 0.42)
+	env.fog_light_color = Color(0.95, 0.74, 0.5)
 	env.fog_density = 1.0
 	env.fog_depth_begin = 0.0
-	env.fog_depth_end = 2100.0
+	env.fog_depth_end = 3200.0
 	env.fog_depth_curve = 0.85
 	env.fog_sun_scatter = 0.35          # dust glows toward the sun
 	env.fog_height = 3.0                # extra dust hugging the ground
@@ -559,7 +638,7 @@ func _setup_environment() -> void:
 	# Thick volumetric dust: hazes nearby dunes and ruins, glows toward the sun.
 	env.volumetric_fog_enabled = true
 	env.volumetric_fog_density = 0.003
-	env.volumetric_fog_albedo = Color(0.95, 0.68, 0.48)
+	env.volumetric_fog_albedo = Color(0.95, 0.78, 0.55)
 	env.volumetric_fog_emission = Color(0.22, 0.12, 0.07)
 	env.volumetric_fog_emission_energy = 1.0
 	env.volumetric_fog_anisotropy = 0.6
@@ -573,7 +652,7 @@ func _setup_environment() -> void:
 	# Setting sun just above the skyline (north-west, ~9 deg up).
 	var to_sun := Vector3(-0.5, 0.16, -0.85).normalized()
 	var sun := DirectionalLight3D.new()
-	sun.light_color = Color(1.0, 0.62, 0.46)
+	sun.light_color = Color(1.0, 0.75, 0.52)
 	sun.light_energy = 1.15
 	sun.shadow_enabled = false
 	sun.sky_mode = DirectionalLight3D.SKY_MODE_LIGHT_ONLY
@@ -581,7 +660,7 @@ func _setup_environment() -> void:
 	sun.basis = Basis.looking_at(-to_sun, Vector3.UP)
 	# Sky-only light that draws a big, soft, faded-red sun disc.
 	var sun_disc := DirectionalLight3D.new()
-	sun_disc.light_color = Color(0.95, 0.38, 0.32)
+	sun_disc.light_color = Color(1.0, 0.62, 0.34)
 	sun_disc.light_energy = 1.0
 	sun_disc.light_angular_distance = 3.5   # big soft disc
 	sun_disc.sky_mode = DirectionalLight3D.SKY_MODE_SKY_ONLY
@@ -602,6 +681,27 @@ func _setup_ui() -> void:
 	menu = Menu.new()
 	menu.chosen.connect(_on_menu_chosen)
 	menu_layer.add_child(menu)
+
+	var touch_layer := CanvasLayer.new()
+	touch_layer.layer = 55
+	add_child(touch_layer)
+	mobile_controls = MobileControls.new()
+	mobile_controls.look.connect(_on_touch_look)
+	touch_layer.add_child(mobile_controls)
+
+	var picker_layer := CanvasLayer.new()
+	picker_layer.layer = 62
+	picker_layer.process_mode = Node.PROCESS_MODE_ALWAYS
+	add_child(picker_layer)
+	song_picker = SongPicker.new()
+	picker_layer.add_child(song_picker)
+
+	var mode_layer := CanvasLayer.new()
+	mode_layer.layer = 65
+	add_child(mode_layer)
+	mode_select = ModeSelect.new()
+	mode_select.picked.connect(_on_mode_picked)
+	mode_layer.add_child(mode_select)
 
 	var post_layer := CanvasLayer.new()
 	post_layer.layer = 100
